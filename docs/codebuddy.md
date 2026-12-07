@@ -37,8 +37,10 @@ A deep build starts:
 codebuddy --acp --permission-mode default
 ```
 
-A deep chat and a question use `--permission-mode plan` instead. There is no subcommand, no
-trailing word, and no model flag on the command line.
+A deep chat and a question use `--permission-mode plan` instead, with the writing and command
+tools denied outright (`--disallowedTools Write,Edit,MultiEdit,NotebookEdit,Bash`), so an `allow`
+rule in your own CodeBuddy settings can't settle a write or a command before `plan` refuses it.
+There is no subcommand, no trailing word, and no model flag on the command line.
 
 ## On another computer
 
@@ -74,9 +76,10 @@ A deep build runs with `--permission-mode default`. A tool call that none of Cod
 rules resolves first comes to `session/request_permission`, and the approval policy decides that
 call only: `permissions.allow` entries from your settings or the project, and reads inside trusted
 directories, run without a request. A deep chat and a question run with `--permission-mode plan`,
-where the CLI refuses every write and command itself. Clean room is refused before CodeBuddy
-starts: the adapter declares no file or terminal capability, so the CLI reads files on its own in
-every mode, and `plan` does not stop a read.
+where the CLI refuses every write and command itself; their writing and command tools are also
+denied outright, because an `allow` rule could settle a call before `plan`'s refusal is reached.
+Clean room is refused before CodeBuddy starts: the adapter declares no file or terminal capability,
+so the CLI reads files on its own in every mode, and `plan` does not stop a read.
 
 This client answers a permission request with a one-time option, found by its `kind` rather than
 the CLI's own id (`allow`): `allow_once` for a grant, so a grant never becomes `allow_always` (a
@@ -85,12 +88,16 @@ order the options come in (an agent's persistent refusal is taken only when it o
 one).
 
 CodeBuddy reaches every MCP tool through one wrapper, `DeferExecuteTool`, naming the real tool in
-its input (`mcp__craft-anything__build_file_write`). The approval policy unwraps it, so it judges
-`build_file_write` rather than the wrapper's name.
+its input (`mcp__craft-anything__build_file_write`). The approval policy unwraps it and translates
+a Craft tool to the action it is — `build_file_write` is judged as the `Write` of its path,
+`build_command_run` as a shell command — so a write inside app/ goes ahead as the agent's own edit
+would, and the tool enforces its containment and approval again when it runs. A Craft tool with no
+action of its own keeps its name, and another server's tool keeps the wrapper: both stay asked
+about.
 
 ## What was checked
 
-Against CodeBuddy CLI 2.182.0 on macOS, signed in:
+Against a signed-in CodeBuddy CLI on macOS:
 
 - `initialize` answered `protocolVersion: 1` and `loadSession: true`.
 - `session/new` answered with four config options: `mode` (permission mode), `model`, `sandbox`
@@ -103,14 +110,14 @@ Against CodeBuddy CLI 2.182.0 on macOS, signed in:
 - Our MCP server was attached on the session and its tools appeared: with `--all-tools` the agent
   listed all of them, including `build_file_write`.
 
-A whole local build ran on 2026-11-25 (2.185.0, macOS): a Rust rebuild of a small Python guessing
+A whole local build ran on 2026-11-25 on macOS: a Rust rebuild of a small Python guessing
 game wrote `app/`, `cargo build --release` passed, the check passed 4 of 5 (the mechanics
 comparison stays unverified), and the program runs. Two earlier attempts had ended after two turns
 that wrote nothing; the cause was the project refusing the builder's own tools (`other_tools`, the
 one kind with no rule of its own) in Auto mode, so its `Running` calls were refused. Allowing that
 kind for the project let it write.
 
-The ACP session also ran over `ssh` on 2026-11-25 (CodeBuddy 2.186.0 on an x86_64 Linux host, after
+The ACP session also ran over `ssh` on 2026-11-25 (on an x86_64 Linux host, after
 a sign-in there): a question ran the whole ssh path with the folder that host reported, `doctor`
 answered for the remote backend, the remote helper answered an MCP `initialize`, and a whole build
 wrote `app/` on the host, where `cargo build` and its screenshot and self-test checks passed. What
@@ -125,5 +132,6 @@ shims on Windows have failed starts here before (see `docs/pitfalls.md`, "Found 
 \"isn't on your PATH\" when run" — `which` finds a `gemini.cmd`-style shim but a bare name starts
 only `.exe`). Until it is tried, say unknown rather than assume either way.
 
-Unit tests cover the argument refusal, the access modes, the session config queue, the model
-catalogue, the wrapper unwrapping, and the grants table.
+Unit tests cover the argument refusal, the access modes (including the outright denial of writes
+and commands in the read-only ones), the session config queue, the model catalogue and its
+fallback, the wrapper unwrapping and translation, and the grants table.

@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The built-in tools a read-only run (a chat, a question) denies outright. `plan` refuses
+/// writes and commands itself, but an `allow` rule from the person's own CodeBuddy settings can
+/// settle a call before that refusal is reached; a denied tool no rule allows.
+const READ_ONLY_DENIED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit,Bash";
+
 /// CodeBuddy's ACP-only adapter, on this computer. `acp = false` fails closed: the documented way to
 /// drive CodeBuddy from another program is `--acp`, and that session is the only channel our
 /// approvals have here.
@@ -48,6 +53,8 @@ impl AgentAdapter for CodeBuddy {
                 without.cli_model = None;
                 match super::super::acp_model_metadata(config, &without, directory, stop) {
                     Ok(metadata) => Ok(catalogue(&metadata, &without)),
+                    // A stop that ended the fallback is the answer, not the first request's failure.
+                    Err(e) if e.code == ErrorCode::Cancelled => Err(e),
                     Err(_) => Err(first),
                 }
             }
@@ -113,14 +120,22 @@ impl AgentAdapter for CodeBuddy {
     /// A builder asks before a tool call that none of CodeBuddy's own `allow` rules resolves:
     /// `default` sends those to `session/request_permission`, and our policy answers that call only
     /// (`allow_once`). A chat and a question run in `plan`, where the CLI refuses every write and
-    /// command itself. Both were checked against CodeBuddy 2.182.0.
+    /// command itself; their writing and command tools are denied outright too, so no `allow` rule
+    /// from the person's own CodeBuddy settings can settle such a call before `plan` refuses it.
+    /// Both were checked against a signed-in CodeBuddy CLI.
     fn acp_mode_options(&self, _options: &BackendOptions, access: Access) -> Vec<String> {
         let mode = match access {
             Access::Build => "default",
             // Refused by `validate_access`; the most restrictive mode is still the safe answer.
             Access::Analyse | Access::Question | Access::CleanRoomAnalyse | Access::CleanRoomBuild | Access::CleanRoomQuestion => "plan",
         };
-        vec!["--permission-mode".into(), mode.into()]
+        let mut args = vec!["--permission-mode".into(), mode.into()];
+        if access != Access::Build {
+            // One comma-joined argument: the flag takes a list, and a later flag must not be
+            // read as another tool name.
+            args.extend(["--disallowedTools".into(), READ_ONLY_DENIED_TOOLS.into()]);
+        }
+        args
     }
 
     /// The adapter declares no file or terminal capability, so CodeBuddy reads files itself in
@@ -221,12 +236,30 @@ mod tests {
         let options = BackendOptions::default();
         assert_eq!(CodeBuddy.acp_mode_options(&options, Access::Build), ["--permission-mode", "default"]);
         for access in [Access::Analyse, Access::Question] {
-            assert_eq!(CodeBuddy.acp_mode_options(&options, access), ["--permission-mode", "plan"]);
+            assert_eq!(CodeBuddy.acp_mode_options(&options, access), ["--permission-mode", "plan", "--disallowedTools", READ_ONLY_DENIED_TOOLS]);
         }
         // Refused before a run, yet the arguments are still the restrictive ones.
         for access in [Access::CleanRoomAnalyse, Access::CleanRoomBuild, Access::CleanRoomQuestion] {
-            assert_eq!(CodeBuddy.acp_mode_options(&options, access), ["--permission-mode", "plan"]);
+            assert_eq!(CodeBuddy.acp_mode_options(&options, access), ["--permission-mode", "plan", "--disallowedTools", READ_ONLY_DENIED_TOOLS]);
         }
+    }
+
+    /// A read-only run denies its writing and command tools outright, so an `allow` rule in the
+    /// person's own CodeBuddy settings can't settle a write or a command before `plan` refuses
+    /// it; a build keeps asking, because its calls go through our approval policy.
+    #[test]
+    fn read_only_runs_deny_writes_and_commands_past_any_allow_rule() {
+        let options = BackendOptions::default();
+        for access in [Access::Analyse, Access::Question] {
+            let args = CodeBuddy.acp_mode_options(&options, access);
+            let denied = args.iter().position(|a| a == "--disallowedTools").expect("the tools are denied outright");
+            assert_eq!(args[denied + 1], READ_ONLY_DENIED_TOOLS, "one comma-joined list, so no later flag is read as a tool name");
+            for tool in READ_ONLY_DENIED_TOOLS.split(',') {
+                assert!(args[denied + 1].contains(tool), "{tool} is denied in {access:?}");
+            }
+        }
+        let build = CodeBuddy.acp_mode_options(&options, Access::Build);
+        assert!(!build.iter().any(|a| a.contains("disallowedTools")), "a build's calls are decided by our policy, not denied: {build:?}");
     }
 
     #[test]
@@ -280,5 +313,27 @@ mod tests {
         assert!(models::validate(&options, &models).is_ok());
         options.cli_thinking = Some(crate::Effort::Max);
         assert!(models::validate(&options, &models).is_err());
+    }
+
+    /// The catalogue fallback without the saved model keeps the first request's error, and a
+    /// stop comes back as itself, not as the saved model's failure.
+    #[test]
+    fn the_catalogue_fallback_keeps_the_first_error_and_returns_a_stop() {
+        let config = crate::BackendConfig {
+            name: "CodeBuddy".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "codebuddy".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        let options = BackendOptions { command: Some("craft-anything-no-such-test-agent".into()), cli_model: Some("cb-x".into()), ..Default::default() };
+        // Both requests fail on the missing program: the first error is the answer.
+        let error = CodeBuddy.model_catalog(&config, &options, None, &Stop::default()).unwrap_err();
+        assert_ne!(error.code, ErrorCode::Cancelled, "a failing fallback keeps the first request's error: {error:?}");
+        // A stopped ask says so, whatever the saved model would have asked for.
+        let stopped = Stop::default();
+        stopped.stop();
+        assert_eq!(CodeBuddy.model_catalog(&config, &options, None, &stopped).unwrap_err().code, ErrorCode::Cancelled);
     }
 }

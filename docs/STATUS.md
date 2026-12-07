@@ -953,17 +953,17 @@ screen reader test was made.
   every mode.
   Sign-in is the CLI's own (`/login` in a CLI session, or `CODEBUDDY_API_KEY`); nothing is read.
   CodeBuddy reaches MCP tools through one wrapper (`DeferExecuteTool`), which the approval policy
-  unwraps to the real tool name. Checked against CodeBuddy 2.182.0, signed in: both config ids, a
-  live catalogue validation, `plan` refusing a `mkdir`, `default` sending a permission request,
-  and all our tools listed over the session. A whole local build ran on 2026-11-25 (2.185.0,
-  macOS): a Rust rebuild of a small Python guessing game wrote `app/`, built with
+   unwraps to the real tool name. Checked against a signed-in CodeBuddy CLI: both config ids, a
+   live catalogue validation, `plan` refusing a `mkdir`, `default` sending a permission request,
+   and all our tools listed over the session. A whole local build ran on 2026-11-25 on macOS: a
+   Rust rebuild of a small Python guessing game wrote `app/`, built with
   `cargo build --release`, passed 4 of the 5 checks (build, screenshot, self-test and credits; the
   mechanics comparison stays unverified), and the program runs. Two earlier attempts had ended
   after two turns that wrote nothing: the project's approval for the builder's own tools
   (`other_tools`, the kind with no rule of its own) is refused in Auto mode, so its `Running`
   calls were; allowing that kind let it write. It runs on this computer only: Detect doesn't offer
   it on an SSH host, and a backend with `ssh_host` set is refused. The same ACP session did run
-  over `ssh` (2.186.0 on an x86_64 Linux host, after a sign-in there): a question, `doctor` and the
+   over `ssh` (on an x86_64 Linux host, after a sign-in there): a question, `doctor` and the
   remote helper's MCP `initialize` answered, and a whole build wrote `app/` on the host, where
   `cargo build` passed and its screenshot and self-test checks passed. The comparisons against the
   original stayed unverified, though: the project record and the target live on this computer, and

@@ -153,13 +153,31 @@ fn policy_action(call: &Value) -> (String, Value) {
 }
 
 /// The tool a wrapper call names, and its input: CodeBuddy sends every MCP call as
-/// `{"toolName": "mcp__craft-anything__build_file_write", "params": {…}}`. Another server's tool
-/// keeps the wrapper, because its name means nothing to our approval policy.
+/// `{"toolName": "mcp__craft-anything__build_file_write", "params": {…}}`. A Craft tool becomes
+/// the action the approval policy judges, so it is allowed or asked about as the agent's own
+/// calls are; the tool enforces its containment and approval again when it runs. Another
+/// server's tool keeps the wrapper, because its name means nothing to our approval policy.
 fn deferred_tool(call: &Value) -> Option<(String, Value)> {
     let name = call.pointer("/rawInput/toolName").and_then(Value::as_str)?;
     let tool = name.strip_prefix(&format!("mcp__{MCP_NAME}__"))?;
     let params = call.pointer("/rawInput/params").cloned().unwrap_or_else(|| json!({}));
-    Some((tool.to_string(), params))
+    Some(craft_tool_action(tool, &params))
+}
+
+/// A Craft tool the wrapper names, in the approval policy's shape. The build tools are the
+/// actions [`interaction_tools::decide`] judges — the same checks the tools enforce again when
+/// they run — so a write inside app/ goes ahead as the agent's own edit would, instead of every
+/// call being asked about under a name the policy doesn't know. A tool with no action of its own
+/// keeps its name, so it stays asked about.
+fn craft_tool_action(tool: &str, params: &Value) -> (String, Value) {
+    let s = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+    match tool {
+        "build_file_write" | "build_file_edit" => ("Write".into(), json!({"file_path": s("path")})),
+        "build_command_run" => (CommandShell::for_build_commands().approval_name().into(), json!({"command": s("command")})),
+        "build_file_read" | "build_files_list" | "build_files_search" => ("Read".into(), json!({"file_path": s("path")})),
+        "build_checklist" => ("TodoWrite".into(), Value::Null),
+        _ => (tool.to_string(), params.clone()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -424,13 +442,16 @@ impl AcpCore {
     fn think(&mut self, text: &str) -> Vec<Out> {
         self.thought.push_str(text);
         let mut out = Vec::new();
-        while let Some(end) = self.thought.find('\n') {
-            let rest = self.thought.split_off(end + 1);
-            let line = std::mem::replace(&mut self.thought, rest);
+        let mut consumed = 0;
+        while let Some(end) = self.thought[consumed..].find('\n') {
+            let line_end = consumed + end;
+            let line = &self.thought[consumed..line_end];
+            consumed = line_end + 1;
             if !line.trim().is_empty() {
                 out.push(Out::Event(AgentEvent::Status { text: line.trim().to_string() }));
             }
         }
+        self.thought.drain(..consumed);
         if self.thought.len() >= LONGEST_THOUGHT {
             out.extend(self.end_thought());
         }
@@ -1679,11 +1700,26 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(run("read", json!({"path": "/a"})).0, "Read");
         assert_eq!(run("fetch", json!({"url": "https://x"})).0, "WebFetch");
         assert_eq!(run("other", json!({})).0, "t", "unknown kinds are asked about by title");
-        // CodeBuddy sends every MCP call as one wrapper, naming the real tool in its input.
+        // CodeBuddy sends every MCP call as one wrapper, naming the real tool in its input: a
+        // Craft tool is judged as the action it is (the tool re-checks when it runs), so a
+        // write inside app/ goes ahead as the agent's own edit would, instead of being asked
+        // about under a name the policy doesn't know.
         assert_eq!(
             run("other", json!({"toolName": "mcp__craft-anything__build_file_write", "params": {"path": "app/index.html", "content": "x"}})),
-            ("build_file_write".to_string(), json!({"path": "app/index.html", "content": "x"}))
+            ("Write".to_string(), json!({"file_path": "app/index.html"}))
         );
+        assert_eq!(
+            run("other", json!({"toolName": "mcp__craft-anything__build_command_run", "params": {"command": "npm run build"}})),
+            (CommandShell::for_build_commands().approval_name().to_string(), json!({"command": "npm run build"}))
+        );
+        assert_eq!(
+            run("other", json!({"toolName": "mcp__craft-anything__build_file_read", "params": {"path": "app/a.rs"}})),
+            ("Read".to_string(), json!({"file_path": "app/a.rs"}))
+        );
+        assert_eq!(run("other", json!({"toolName": "mcp__craft-anything__build_checklist", "params": {"todos": []}})).0, "TodoWrite");
+        // A Craft tool with no action of its own keeps its name, and another server's tool
+        // keeps the wrapper: both stay asked about.
+        assert_eq!(run("other", json!({"toolName": "mcp__craft-anything__core_person_ask", "params": {"question": "which?"}})).0, "core_person_ask");
         assert_eq!(
             run("other", json!({"toolName": "mcp__other-server__read_file", "params": {"path": "/x"}})).0,
             "t",
@@ -1693,7 +1729,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         // names one of our tools is still the command that runs.
         assert_eq!(
             run("execute", json!({"toolName": "mcp__craft-anything__build_file_read", "command": "rm -rf app"})),
-            ("Bash".to_string(), json!({"command": "rm -rf app"}))
+            ("Shell".to_string(), json!({"command": "rm -rf app"}))
         );
         assert_eq!(run("edit", json!({"toolName": "mcp__craft-anything__build_file_read", "file_path": "/w/app/x"})).0, "Write");
     }
