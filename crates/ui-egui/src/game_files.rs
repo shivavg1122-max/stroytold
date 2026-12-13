@@ -545,7 +545,7 @@ mod tests {
         let mut name = b"game-".to_vec();
         name.push(0xFF);
         let folder = d.path().join(std::ffi::OsString::from_vec(name));
-        std::fs::create_dir(&folder).unwrap();
+        // Rejection happens before filesystem access; not every Unix filesystem accepts such names.
         assert!(folder.to_str().is_none(), "the folder's name isn't text");
         let (_d2, a, _b) = two_folders();
         let mut app = app();
