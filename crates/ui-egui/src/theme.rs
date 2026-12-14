@@ -365,6 +365,13 @@ pub mod breakpoint {
 /// Extra horizontal room reserved beside the scrolling Settings content.
 pub const SETTINGS_CONTENT_INSET: f32 = 14.0;
 
+/// Width of Settings' tab rail, whatever the language.
+pub const SETTINGS_RAIL_W: f32 = 150.0;
+
+/// Width of a Settings row's title and explanation when they sit beside the control. A longer
+/// translated title wraps inside it, so the controls start at the same place in every language.
+pub const SETTINGS_LABEL_W: f32 = 280.0;
+
 /// Icon sizes.
 pub mod icon {
     pub const XS: f32 = 12.0;

@@ -52,7 +52,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
             ui.horizontal_top(|ui| {
                 ui.set_max_height(h);
                 ui.vertical(|ui| {
-                    ui.set_width(150.0);
+                    ui.set_width(theme::SETTINGS_RAIL_W);
                     egui::ScrollArea::vertical().id_salt("settings-tabs-vertical").auto_shrink([false, false]).min_scrolled_height(h).max_height(h).show(
                         ui,
                         |ui| {
@@ -234,13 +234,15 @@ fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut 
         ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique(("settings-row-controls", title))), add);
     };
     let labels = |ui: &mut Ui| -> egui::Id {
-        ui.set_width(if narrow { ui.available_width() } else { 280.0 });
+        ui.set_width(if narrow { ui.available_width() } else { theme::SETTINGS_LABEL_W });
         let title = RichText::new(tr(title)).font(theme::medium(theme::BODY));
+        // A label in a left-to-right layout doesn't wrap by default: a long translated title
+        // would widen the column and push the controls right (#2857). It wraps in the column.
         let label_id = if narrow {
-            ui.label(title).id
+            ui.add(egui::Label::new(title).wrap()).id
         } else {
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), widgets::control_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(title).id
+                ui.add(egui::Label::new(title).wrap()).id
             })
             .inner
         };
@@ -342,7 +344,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     }
     one_control(ui, "When a folder you pick has files", "Whether they're the app to edit in place, or material the app starts from beside them.", |ui| {
         let current = crate::folders::EXISTING_CHOICES.iter().find(|(_, v)| *v == app.settings.existing_files).map_or("Ask each time", |(l, _)| *l);
-        let r = widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("existing-files"), ui.spacing().combo_width, tr(current), |ui| {
             for (label, value) in crate::folders::EXISTING_CHOICES {
                 if widgets::menu_item(ui, app.settings.existing_files == value, tr(label)).clicked() {
                     app.settings.existing_files = value;
@@ -459,7 +461,7 @@ fn renderer(app: &mut CraftApp, ui: &mut Ui) {
         sub = format!("{said} {sub}");
     }
     one_control_with_subtitle(ui, "Draw the window with", &sub, |ui| {
-        let r = widgets::dropdown("renderer").selected_text(label(app.settings.renderer)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("renderer"), ui.spacing().combo_width, label(app.settings.renderer), |ui| {
             for choice in RendererChoice::ALL {
                 if widgets::menu_item(ui, app.settings.renderer == choice, label(choice)).clicked() && app.settings.renderer != choice {
                     app.settings.renderer = choice;
@@ -475,7 +477,7 @@ fn language(app: &mut CraftApp, ui: &mut Ui) {
     one_control(ui, "Language", "", |ui| {
         let selected = (!app.settings.language.trim().is_empty()).then(|| crate::i18n::language_from_tag(&app.settings.language).unwrap_or("en"));
         let current = LANGUAGES.iter().find(|l| Some(l.code) == selected).map(|l| l.name).unwrap_or("System");
-        let r = widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("lang"), ui.spacing().combo_width, tr(current), |ui| {
             if widgets::menu_item(ui, app.settings.language.trim().is_empty(), tr("System")).clicked() {
                 app.settings.language.clear();
                 crate::i18n::set_language("");
@@ -2099,6 +2101,56 @@ mod tests {
         // Korean, the language this was found in, has the line.
         let ko = crate::i18n::LANGUAGES.iter().find(|l| l.code == "ko").unwrap();
         assert!(ko.source.contains("Couldn't save your settings.\t설정을 저장하지 못했습니다."));
+    }
+
+    /// #2857: a title that wraps in the fixed label column is as tall as its lines (the child UI
+    /// the row allocates is a minimum size and doesn't clip), inside its row and the scroll area's
+    /// clip, with the explanation below its last line; the control column starts where a one-line
+    /// row's does.
+    #[test]
+    fn a_wrapped_row_title_gets_the_height_of_its_lines() {
+        const LONG: &str = "A row title long enough that it needs a second and then a third line in the Settings label column, as a translation can";
+        const SUB: &str = "The explanation under the long title";
+        let context = egui::Context::default();
+        crate::theme::install_fonts(&context);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+        // (top, bottom) of each row and the left edge of its control.
+        let mut rows = Vec::new();
+        let mut output = context.run_ui(input, |ui| {
+            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                for (title, sub) in [("Short", ""), (LONG, SUB), ("Short after", "")] {
+                    let top = ui.cursor().top();
+                    let mut left = f32::NAN;
+                    row_with_subtitle(ui, title, sub, |ui| {
+                        left = ui.add_sized(Vec2::new(CONTROL_W, widgets::control_height()), egui::Button::new("x")).rect.left();
+                    });
+                    rows.push((top, ui.cursor().top(), left));
+                }
+            });
+        });
+        output.textures_delta.clear();
+        let text = |wanted: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == wanted => Some((t.galley.rect.translate(t.pos.to_vec2()), clipped.clip_rect)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{wanted:?} wasn't drawn"))
+        };
+        let (title, clip) = text(LONG);
+        let (sub, _) = text(SUB);
+        let (short, _) = text("Short");
+        let (top, bottom, left) = rows[1];
+        assert!(title.height() > widgets::control_height() && title.height() >= 2.0 * short.height() - 0.5, "title {title:?} isn't wrapped ({short:?})");
+        assert!(title.width() <= theme::SETTINGS_LABEL_W + 0.5, "title {title:?} is wider than its column");
+        assert!(title.top() >= top - 0.5 && title.bottom() <= bottom + 0.5, "title {title:?} outside its row {top}..{bottom}");
+        assert!(clip.contains_rect(title), "title {title:?} clipped by {clip:?}");
+        assert!(sub.top() >= title.bottom() - 0.5 && sub.bottom() <= bottom + 0.5, "explanation {sub:?} not below title {title:?}");
+        assert!((left - rows[0].2).abs() <= 0.5 && (left - rows[2].2).abs() <= 0.5, "control columns {rows:?}");
+        // The row after starts below the whole title, not over its second line.
+        assert!(rows[2].0 >= sub.bottom() - 0.5, "next row at {} over {sub:?}", rows[2].0);
     }
 
     /// R5.2: a renderer chosen in Settings that the start set aside is said beside the choice, and
