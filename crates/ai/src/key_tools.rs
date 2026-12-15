@@ -63,7 +63,7 @@ pub struct ProviderParams {
     pub provider: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetParams {
     /// The provider's key.
@@ -71,6 +71,12 @@ pub struct SetParams {
     /// The asset provider's id (default `fal`).
     #[serde(default)]
     pub provider: Option<String>,
+}
+
+impl std::fmt::Debug for SetParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetParams").field("api_key", &"<redacted>").field("provider", &self.provider).finish()
+    }
 }
 
 /// The session's asset providers (a fork's or a test's, else the built-in ones).

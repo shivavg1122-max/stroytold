@@ -44,7 +44,7 @@ pub const MAX_TOKENS: u32 = 64_000;
 /// Most content blocks we track in one response.
 const MAX_BLOCKS: usize = 4096;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Anthropic {
     pub base_url: String,
     pub api_key: String,
@@ -54,6 +54,18 @@ pub struct Anthropic {
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
     pub backend: Option<String>,
+}
+
+impl std::fmt::Debug for Anthropic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Anthropic")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("fallbacks", &self.fallbacks)
+            .field("stream_limit", &self.stream_limit)
+            .finish()
+    }
 }
 
 impl Anthropic {
