@@ -559,7 +559,15 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         input.files.iter().filter(|f| f.path.ends_with("package.json") && (f.path == "package.json" || f.path.ends_with("/package.json"))).collect();
     pkgs.sort_by_key(|f| (in_node_modules(&f.path), f.path.matches('/').count()));
     for f in &pkgs {
-        let Ok(v) = serde_json::from_slice::<Value>(&f.bytes) else { continue };
+        let v = match serde_json::from_slice::<Value>(&f.bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                if !in_node_modules(&f.path) {
+                    g.limitations.push(("package.json".into(), format!("{} is not valid JSON: {e}", f.path)));
+                }
+                continue;
+            }
+        };
         if in_node_modules(&f.path) {
             if vendor_pkgs.len() < 5000 {
                 vendor_pkgs.push(json!({"name": v.get("name"), "version": v.get("version"), "source": "package-json", "path": f.path}));
@@ -1504,6 +1512,22 @@ mod tests {
         let (_, message) = g.limitations.iter().find(|(k, _)| k == "facts_truncated").expect("facts_truncated limitation");
         assert!(message.contains("imports"), "{message}");
         assert!(!g.edges.iter().any(|e| e.from == "module:main.js" && e.to == "module:lost.js"));
+    }
+
+    /// A malformed application manifest is named in the limitations; a malformed vendor one stays quiet.
+    #[test]
+    fn malformed_package_json_is_reported_only_outside_node_modules() {
+        let app = graph_of(vec![("package.json", "{not json".into()), ("main.js", String::new())]);
+        let (_, message) = app.limitations.iter().find(|(k, _)| k == "package.json").expect("package.json limitation");
+        let parse_error = serde_json::from_slice::<serde_json::Value>(b"{not json").unwrap_err();
+        assert_eq!(message, &format!("package.json is not valid JSON: {parse_error}"));
+
+        let vendor = graph_of(vec![
+            ("package.json", r#"{"name":"app","main":"main.js"}"#.into()),
+            ("node_modules/dep/package.json", "{not json".into()),
+            ("main.js", String::new()),
+        ]);
+        assert!(!vendor.limitations.iter().any(|(k, _)| k == "package.json"), "{:?}", vendor.limitations);
     }
 
     #[test]
