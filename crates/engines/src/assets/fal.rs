@@ -187,6 +187,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .user_agent("CraftAnything")
+        .tls_config(crate::tls_config())
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(timeout))
         .timeout_recv_body(Some(Duration::from_secs(10 * 60)))
@@ -595,5 +596,15 @@ mod tests {
         let uri = data_uri(b"hi", "image/png");
         assert_eq!(uri, "data:image/png;base64,aGk=");
         assert_eq!(download(&uri).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn fal_agent_uses_the_platform_trust_store() {
+        let client = agent(Duration::from_secs(5));
+        assert!(
+            matches!(client.config().tls_config().root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+            "expected PlatformVerifier, got {:?}",
+            client.config().tls_config().root_certs()
+        );
     }
 }

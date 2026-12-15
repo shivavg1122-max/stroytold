@@ -30,6 +30,12 @@ pub use version::version_order;
 
 use std::path::{Path, PathBuf};
 
+/// TLS configuration using the operating system's certificate trust store instead of a
+/// compile-time root list, matching `craft-update`.
+pub fn tls_config() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build()
+}
+
 /// Cut `line` to at most `max` bytes without splitting a UTF-8 character. The engine parsers cap
 /// each line before inspecting hostile output; a plain byte slice can land inside a character, and
 /// keeping the whole line then would defeat the cap.

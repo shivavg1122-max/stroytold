@@ -455,6 +455,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
         // Never follow a redirect: every request stays on the address the person gave.
         .max_redirects(0)
         .user_agent("CraftAnything")
+        .tls_config(crate::tls_config())
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(timeout))
         .build()
@@ -806,6 +807,16 @@ mod tests {
         assert!(!ComfyUi::new("", "", None).needs_key());
         assert_eq!(device_name("cpu"), "cpu");
         assert_eq!(device_name("cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync"), "NVIDIA GeForce RTX 3060");
+    }
+
+    #[test]
+    fn comfyui_agent_uses_the_platform_trust_store() {
+        let client = agent(Duration::from_secs(5));
+        assert!(
+            matches!(client.config().tls_config().root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+            "expected PlatformVerifier, got {:?}",
+            client.config().tls_config().root_certs()
+        );
     }
 
     /// Against a real server: `COMFYUI_URL` and `COMFYUI_CHECKPOINT`. Run with `--ignored`.

@@ -17,6 +17,7 @@ pub fn agent(connect: Duration, first_byte: Duration, body: Duration) -> ureq::A
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .user_agent(USER_AGENT)
+        .tls_config(craft_anything_engines::tls_config())
         .timeout_connect(Some(connect))
         .timeout_recv_response(Some(first_byte))
         .timeout_recv_body(Some(body))
@@ -943,5 +944,158 @@ mod tests {
         };
         assert_eq!(crate::TurnFailure::from_api(&error), crate::TurnFailure { kind: crate::FailureKind::RateLimited, retry_after_secs: Some(7) });
         server.join().unwrap();
+    }
+
+    #[test]
+    fn http_agents_use_the_platform_trust_store() {
+        for client in [agent(Duration::from_secs(5), Duration::from_secs(5), Duration::from_secs(5)), quick_agent(Duration::from_secs(5)), stream_agent(None)] {
+            assert!(
+                matches!(client.config().tls_config().root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+                "expected PlatformVerifier, got {:?}",
+                client.config().tls_config().root_certs()
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_self_signed_tls_server_is_rejected_while_trusted_ca_succeeds() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = key.cert.der().clone();
+        let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], private.into())
+                .unwrap(),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("https://localhost:{port}/v1/models");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((socket, _)) = listener.accept() else { break };
+                socket.set_nonblocking(false).unwrap();
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server_cfg.clone()).unwrap(), socket);
+                let mut reader = BufReader::new(&mut tls);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = r#"{"data":[{"id":"local-model"}]}"#;
+                let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+
+        // Production agent must still strictly reject an untrusted self-signed certificate.
+        let untrusted = quick_agent(Duration::from_secs(5));
+        let err = get_json(&untrusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
+
+        // A client configured with the self-signed root CA succeeds against the same server.
+        let trusted_tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&[ureq::tls::Certificate::from_der(cert.as_ref()).to_owned()]))
+            .build();
+        let trusted =
+            ureq::Agent::config_builder().http_status_as_error(false).tls_config(trusted_tls).timeout_connect(Some(Duration::from_secs(5))).build().new_agent();
+        let ok = get_json(&trusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(ok["data"][0]["id"], "local-model");
+        server.join().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        if let Ok(url) = std::env::var("CRAFT_ANYTHING_TEST_TLS_URL") {
+            let agent = quick_agent(Duration::from_secs(5));
+            let ok = get_json(&agent, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5)).unwrap();
+            assert_eq!(ok["data"][0]["id"], "local-model");
+            return;
+        }
+
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = key.cert.der().clone();
+        let cert_pem = key.cert.pem();
+        let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], private.into())
+                .unwrap(),
+        );
+
+        let pem_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(pem_file.path(), cert_pem.as_bytes()).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("https://localhost:{port}/v1/models");
+        let child_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_finished_srv = Arc::clone(&child_finished);
+        let server = std::thread::spawn(move || -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if child_finished_srv.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+                            return Err("child exited or timed out before connecting to test TLS server".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(format!("test TLS server accept failed: {err}")),
+                }
+            };
+            socket.set_nonblocking(false).map_err(|err| format!("set_nonblocking failed: {err}"))?;
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+            let server_conn = rustls::ServerConnection::new(server_cfg).map_err(|err| format!("server TLS init failed: {err}"))?;
+            let mut tls = rustls::StreamOwned::new(server_conn, socket);
+            let mut reader = BufReader::new(&mut tls);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let body = r#"{"data":[{"id":"local-model"}]}"#;
+            let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            Ok(())
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", "http::tests::platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux", "--nocapture"])
+            .env("CRAFT_ANYTHING_TEST_TLS_URL", &url)
+            .env("SSL_CERT_FILE", pem_file.path());
+        for var in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().unwrap();
+        child_finished.store(true, std::sync::atomic::Ordering::Release);
+        let server_res = server.join().unwrap();
+        assert!(out.status.success(), "child failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        server_res.unwrap();
     }
 }

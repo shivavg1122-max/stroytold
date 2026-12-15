@@ -19,7 +19,7 @@ log = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
-ureq = "3"
+ureq = { version = "3", features = ["platform-verifier"] }
 # The same version the engine crate uses (fal.ai sends files as base64 in some answers).
 base64 = "0.22"
 # The WebSocket handshake of the CDP client.

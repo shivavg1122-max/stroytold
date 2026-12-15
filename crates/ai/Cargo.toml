@@ -23,7 +23,7 @@ regex = { workspace = true }
 # Already present transitively; explicit language tags use ICU's parser.
 icu_locale_core = "2"
 toml = { workspace = true }
-ureq = "3"
+ureq = { version = "3", features = ["platform-verifier"] }
 # Pictures are sent to models as base64 (the same version the engine crate uses).
 base64 = "0.22"
 dirs = "6"
@@ -39,5 +39,7 @@ keyring = { version = "3", default-features = false, features = ["apple-native"]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
 craft-anything-testkit = { workspace = true }

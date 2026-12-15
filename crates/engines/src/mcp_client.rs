@@ -342,9 +342,7 @@ impl Http {
         })
     }
 
-    /// POSTs `msg`, giving up at `deadline` across every redirect hop and before resending once
-    /// `cancelled` says so.
-    fn post(&mut self, msg: &Value, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<ureq::http::Response<ureq::Body>, ToolError> {
+    fn agent_config(&self) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         // Redirects are followed by hand below, for https too: each target is checked before the
         // body is sent again, and the configured headers and session go only to the configured
         // server. With no redirects allowed, ureq returns a 3xx answer as it is.
@@ -353,6 +351,7 @@ impl Http {
             .http_status_as_error(false)
             .max_redirects(0)
             .user_agent("CraftAnything")
+            .tls_config(crate::tls_config())
             .timeout_connect(Some(Duration::from_secs(20)));
         if !self.https {
             // Plain HTTP is allowed only to loopback, so no proxy may carry it off this computer.
@@ -362,7 +361,13 @@ impl Http {
         if let Some(tls) = &self.tls {
             builder = builder.proxy(None).tls_config(tls.clone());
         }
-        let agent = builder.build().new_agent();
+        builder
+    }
+
+    /// POSTs `msg`, giving up at `deadline` across every redirect hop and before resending once
+    /// `cancelled` says so.
+    fn post(&mut self, msg: &Value, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<ureq::http::Response<ureq::Body>, ToolError> {
+        let agent = self.agent_config().build().new_agent();
         #[cfg(test)]
         let agent = self.agent.clone().unwrap_or(agent);
         let body = msg.to_string();
@@ -1540,5 +1545,16 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(err.message.contains("answered 302"), "{err:?}");
         assert_eq!((home_seen.join().unwrap().len(), other_seen.join().unwrap().len()), (1, 0));
+    }
+
+    #[test]
+    fn mcp_https_agent_uses_the_platform_trust_store() {
+        let http = Http::new("secure", &ServerUrl { url: "https://localhost:8443/mcp".into(), headers: BTreeMap::new() }).unwrap();
+        let agent = http.agent_config().build().new_agent();
+        assert!(
+            matches!(agent.config().tls_config().root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+            "expected PlatformVerifier, got {:?}",
+            agent.config().tls_config().root_certs()
+        );
     }
 }

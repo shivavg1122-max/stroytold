@@ -193,6 +193,16 @@ fn an_untrusted_certificate_is_still_refused() {
     assert_eq!(https.seen.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn download_agent_uses_the_platform_trust_store() {
+    let agent = download_config().build().new_agent();
+    assert!(
+        matches!(agent.config().tls_config().root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+        "expected PlatformVerifier, got {:?}",
+        agent.config().tls_config().root_certs()
+    );
+}
+
 /// Windows' manual proxy setting, as the registry keeps it (#1827).
 #[test]
 fn a_manual_system_proxy_is_read_as_windows_writes_it() {
