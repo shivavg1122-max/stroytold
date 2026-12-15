@@ -25,7 +25,7 @@ pub mod version;
 #[cfg(feature = "wasm-plugins")]
 pub mod wasm_plugin;
 
-pub use table::{ArchiveFormat, ENGINES, ExternalEngine, Install, PackagePath, Pin};
+pub use table::{ArchiveFormat, ENGINES, ExternalEngine, Install, PackagePath, Pin, VersionedPath};
 pub use version::version_order;
 
 use std::path::{Path, PathBuf};
@@ -104,10 +104,17 @@ pub fn locate(id: &str, overrides: &dyn ToolPathLookup, store: &Path) -> Option<
     locate_configured(id, overrides, store).or_else(|| {
         let e = engine(id)?;
         find_on_path(e.host_exes())
-            .or_else(|| e.known_install_paths().into_iter().find(|p| p.is_file()))
+            .or_else(|| locate_in_standard_locations(e, std::env::consts::OS, &|var| std::env::var_os(var)))
             .or_else(|| find_in_package_paths(e).map(|(p, _)| p))
             .or_else(|| find_in_known_roots(id, e.host_exes(), &e.known_root_folders()))
     })
+}
+
+fn locate_in_standard_locations(e: &ExternalEngine, os: &str, env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    e.known_install_paths_for(os, env)
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| e.versioned_install_roots_for(os, env).into_iter().find_map(|(dir, rel)| newest_versioned_file(&dir, rel)))
 }
 
 /// Find an engine where the settings or the managed store say only: what [`locate`] finds before
@@ -215,8 +222,12 @@ fn package_path_at(prefix: &Path, package: &str, rel: &str) -> Option<PathBuf> {
     if stable.is_file() {
         return Some(stable);
     }
-    let cellar = prefix.join("Cellar").join(package);
-    let mut versions: Vec<PathBuf> = std::fs::read_dir(&cellar).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    newest_versioned_file(&prefix.join("Cellar").join(package), rel)
+}
+
+/// The newest `<dir>/<version>/<rel>` file under `dir` (newest folder by [`version_order`] first).
+fn newest_versioned_file(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     versions.sort_by(|a, b| version_order(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
     versions.iter().rev().map(|v| v.join(rel)).find(|p| p.is_file())
 }
@@ -385,6 +396,108 @@ mod tests {
     fn browsers_are_looked_for_under_their_linux_package_names() {
         let exes = engine("chromium").unwrap().exes;
         assert!(["google-chrome-stable", "brave-browser", "microsoft-edge"].iter().all(|x| exes.contains(x)), "{exes:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_edgecore_msedge_is_located_at_newest_version() {
+        const INNER_STORE: &str = "CRAFT_ANYTHING_TEST_EDGECORE_STORE";
+        if let Some(store) = std::env::var_os(INNER_STORE) {
+            let found = locate("chromium", &NoOverrides, Path::new(&store));
+            match found {
+                Some(p) => println!("\nFOUND {}", p.display()),
+                None => println!("\nNONE"),
+            }
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let pf = d.path().join("pf");
+        let pf86 = d.path().join("pf86");
+        let local = d.path().join("local");
+        let home = d.path().join("home");
+        let store = d.path().join("store");
+        let path_empty = d.path().join("path");
+        for dir in [&pf, &pf86, &local, &home, &store, &path_empty] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let older = pf86.join("Microsoft").join("EdgeCore").join("156.0.4314.9").join("msedge.exe");
+        let newest = pf86.join("Microsoft").join("EdgeCore").join("156.0.4314.50").join("msedge.exe");
+        for p in [&older, &newest] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["tests::windows_edgecore_msedge_is_located_at_newest_version", "--exact", "--nocapture", "--test-threads=1"])
+            .env("PATH", &path_empty)
+            .env("USERPROFILE", &home)
+            .env("ProgramFiles", &pf)
+            .env("ProgramFiles(x86)", &pf86)
+            .env("LOCALAPPDATA", &local)
+            .env(INNER_STORE, &store)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let found = stdout.lines().find_map(|l| l.strip_prefix("FOUND "));
+        assert_eq!(found.map(PathBuf::from), Some(newest), "stdout: {stdout}");
+    }
+
+    /// Windows Edge in the `EdgeCore\<version>` layout (#2762): newest version wins numerically,
+    /// non-versioned or incomplete folders don't shadow a working version, all three Windows roots
+    /// (`ProgramFiles`, `ProgramFiles(x86)`, `LOCALAPPDATA`) are probed, and classic fixed paths
+    /// (Chrome, classic Edge, Brave) keep precedence when present.
+    #[test]
+    fn windows_edgecore_layout_is_probed_across_versions_and_install_roots() {
+        let chromium = engine("chromium").unwrap();
+        let touch = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        };
+        let d = tempfile::tempdir().unwrap();
+        let pf = d.path().join("pf");
+        let pf86 = d.path().join("pf86");
+        let local = d.path().join("local");
+        let env = |var: &str| match var {
+            "ProgramFiles" => Some(pf.as_os_str().to_os_string()),
+            "ProgramFiles(x86)" => Some(pf86.as_os_str().to_os_string()),
+            "LOCALAPPDATA" => Some(local.as_os_str().to_os_string()),
+            _ => None,
+        };
+        assert_eq!(locate_in_standard_locations(chromium, "windows", &env), None);
+
+        // Per-user LOCALAPPDATA EdgeCore works when system folders are empty.
+        let local_edge = local.join("Microsoft/EdgeCore/155.0.1.2/msedge.exe");
+        touch(&local_edge);
+        assert_eq!(locate_in_standard_locations(chromium, "windows", &env), Some(local_edge));
+
+        // ProgramFiles(x86) EdgeCore: newest numeric version wins over `.9` and unversioned `Optimized`,
+        // and an incomplete newer folder without `msedge.exe` is skipped.
+        let core86 = pf86.join("Microsoft/EdgeCore");
+        let v_9 = core86.join("156.0.4314.9/msedge.exe");
+        let v_50 = core86.join("156.0.4314.50/msedge.exe");
+        let opt = core86.join("Optimized/msedge.exe");
+        touch(&v_9);
+        touch(&v_50);
+        touch(&opt);
+        std::fs::create_dir_all(core86.join("157.0.0.1")).unwrap();
+        std::fs::write(core86.join(".arch"), b"x64").unwrap();
+        assert_eq!(locate_in_standard_locations(chromium, "windows", &env), Some(v_50.clone()));
+
+        // ProgramFiles EdgeCore takes precedence over ProgramFiles(x86) just like `CHROMIUM_PATHS`.
+        let pf_edge = pf.join("Microsoft/EdgeCore/156.0.4314.50/msedge.exe");
+        touch(&pf_edge);
+        assert_eq!(locate_in_standard_locations(chromium, "windows", &env), Some(pf_edge.clone()));
+
+        // Existing classic paths (Brave, Edge/Application, Chrome) still win when present.
+        let brave = local.join("BraveSoftware/Brave-Browser/Application/brave.exe");
+        touch(&brave);
+        assert_eq!(locate_in_standard_locations(chromium, "windows", &env), Some(brave));
+        let classic_edge = pf86.join("Microsoft/Edge/Application/msedge.exe");
+        touch(&classic_edge);
+        assert_eq!(locate_in_standard_locations(chromium, "windows", &env), Some(classic_edge));
+        let chrome = pf.join("Google/Chrome/Application/chrome.exe");
+        touch(&chrome);
+        assert_eq!(locate_in_standard_locations(chromium, "windows", &env), Some(chrome));
     }
 
     #[test]

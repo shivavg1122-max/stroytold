@@ -79,6 +79,19 @@ pub struct KnownPath {
     pub rel: &'static str,
 }
 
+/// A standard install location whose executable sits inside a `<version>/` sub-folder
+/// (`<base>/<dir>/<version>/<rel>`), such as Windows Edge's `Microsoft/EdgeCore/<version>/msedge.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionedPath {
+    /// Host OS as in `std::env::consts::OS`.
+    pub os: &'static str,
+    pub base: Base,
+    /// Folder containing `<version>/` sub-folders, relative to `base`.
+    pub dir: &'static str,
+    /// The executable, relative to each `<version>/` sub-folder.
+    pub rel: &'static str,
+}
+
 /// Where a package manager keeps a program it installed: a stable link at
 /// `<prefix>/opt/<package>/<rel>`, with the real copy under `<prefix>/Cellar/<package>/<version>/`.
 /// Homebrew's Ghidra formula is like that: only `ghidraRun` is linked onto PATH, and the headless
@@ -126,6 +139,8 @@ pub struct ExternalEngine {
     pub exes_windows: &'static [&'static str],
     /// Standard install locations, searched after PATH.
     pub known_paths: &'static [KnownPath],
+    /// Versioned standard install folders (`<base>/<dir>/<version>/<rel>`), searched after `known_paths`.
+    pub versioned_paths: &'static [VersionedPath],
     /// Package-manager locations (`Homebrew's opt/Cellar`), searched after the standard install
     /// locations and before the unpacked folders.
     pub package_paths: &'static [PackagePath],
@@ -169,17 +184,19 @@ impl ExternalEngine {
         self.pin_for(std::env::consts::OS, std::env::consts::ARCH)
     }
 
+    /// Standard install locations on `os` with environment resolved by `env` (they may not exist).
+    pub(crate) fn known_install_paths_for(&self, os: &str, env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
+        self.known_paths.iter().filter(|k| k.os == os).filter_map(|k| Some(resolve_base(k.base, env)?.join(k.rel))).collect()
+    }
+
     /// Standard install locations on this computer, most common first (they may not exist).
     pub fn known_install_paths(&self) -> Vec<std::path::PathBuf> {
-        let os = std::env::consts::OS;
-        self.known_paths
-            .iter()
-            .filter(|k| k.os == os)
-            .filter_map(|k| match k.base {
-                Base::Env(var) => std::env::var_os(var).map(|v| std::path::Path::new(&v).join(k.rel)),
-                Base::Dir(dir) => Some(std::path::Path::new(dir).join(k.rel)),
-            })
-            .collect()
+        self.known_install_paths_for(std::env::consts::OS, &|var| std::env::var_os(var))
+    }
+
+    /// Versioned install roots `(parent_dir, rel)` on `os` with environment resolved by `env`.
+    pub(crate) fn versioned_install_roots_for(&self, os: &str, env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<(std::path::PathBuf, &'static str)> {
+        self.versioned_paths.iter().filter(|v| v.os == os).filter_map(|v| Some((resolve_base(v.base, env)?.join(v.dir), v.rel))).collect()
     }
 
     /// The package-manager locations for this engine on this OS (`Homebrew's opt/Cellar` rows).
@@ -194,19 +211,24 @@ impl ExternalEngine {
         self.known_roots
             .iter()
             .filter(|k| k.os == os)
-            .filter_map(|k| {
-                let base = match k.base {
-                    Base::Env(var) => std::path::PathBuf::from(std::env::var_os(var)?),
-                    Base::Dir(dir) => std::path::PathBuf::from(dir),
-                };
-                Some((base.join(k.rel), k.depth))
-            })
+            .filter_map(|k| Some((resolve_base(k.base, &|var| std::env::var_os(var))?.join(k.rel), k.depth)))
             .collect()
+    }
+}
+
+fn resolve_base(base: Base, env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    match base {
+        Base::Env(var) => Some(std::path::PathBuf::from(env(var)?)),
+        Base::Dir(dir) => Some(std::path::PathBuf::from(dir)),
     }
 }
 
 const fn win(base: &'static str, rel: &'static str) -> KnownPath {
     KnownPath { os: "windows", base: Base::Env(base), rel }
+}
+
+const fn win_versioned(base: &'static str, dir: &'static str, rel: &'static str) -> VersionedPath {
+    VersionedPath { os: "windows", base: Base::Env(base), dir, rel }
 }
 
 const fn mac(base: Base, rel: &'static str) -> KnownPath {
@@ -222,6 +244,8 @@ const fn linux_home(rel: &'static str) -> KnownPath {
 }
 
 const NO_PATHS: &[KnownPath] = &[];
+
+const NO_VERSIONED_PATHS: &[VersionedPath] = &[];
 
 const NO_PKG_PATHS: &[PackagePath] = &[];
 
@@ -301,6 +325,13 @@ const CHROMIUM_PATHS: &[KnownPath] = &[
     linux_home(".local/share/flatpak/exports/bin/com.brave.Browser"),
     linux_home(".local/share/flatpak/exports/bin/org.chromium.Chromium"),
     linux_home(".local/share/flatpak/exports/bin/com.microsoft.Edge"),
+];
+
+/// Newer Windows Edge installs put `msedge.exe` under `EdgeCore\<version>\` instead of `Edge\Application\`.
+const CHROMIUM_VERSIONED_PATHS: &[VersionedPath] = &[
+    win_versioned("ProgramFiles", "Microsoft/EdgeCore", "msedge.exe"),
+    win_versioned("ProgramFiles(x86)", "Microsoft/EdgeCore", "msedge.exe"),
+    win_versioned("LOCALAPPDATA", "Microsoft/EdgeCore", "msedge.exe"),
 ];
 
 /// Android platform-tools r37.0.1. SHA-256 computed from Google's files, whose size and SHA-1
@@ -455,6 +486,7 @@ const fn manual(
         exes,
         exes_windows,
         known_paths: NO_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
@@ -472,6 +504,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         exes: &["analyzeHeadless"],
         exes_windows: &["analyzeHeadless.bat"],
         known_paths: GHIDRA_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: GHIDRA_PKG_PATHS,
         known_roots: GHIDRA_ROOTS,
         path_setting: false,
@@ -484,6 +517,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         exes: &["adb"],
         exes_windows: &["adb.exe"],
         known_paths: NO_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
@@ -496,6 +530,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         exes: &["jadx"],
         exes_windows: &["jadx.bat"],
         known_paths: NO_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
@@ -508,6 +543,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         exes: &["apktool"],
         exes_windows: &["apktool.bat"],
         known_paths: NO_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
@@ -533,6 +569,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         ],
         exes_windows: &["chrome.exe", "msedge.exe", "brave.exe"],
         known_paths: CHROMIUM_PATHS,
+        versioned_paths: CHROMIUM_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
@@ -552,6 +589,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         exes: &["java"],
         exes_windows: &["java.exe"],
         known_paths: NO_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
@@ -566,6 +604,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         exes: &["rizin"],
         exes_windows: &["rizin.exe"],
         known_paths: NO_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
@@ -579,6 +618,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         exes: &["vineflower"],
         exes_windows: &["vineflower.bat", "vineflower.cmd"],
         known_paths: NO_PATHS,
+        versioned_paths: NO_VERSIONED_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
         path_setting: true,
