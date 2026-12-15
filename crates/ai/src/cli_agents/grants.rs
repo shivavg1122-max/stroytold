@@ -140,6 +140,9 @@ const DECLARED: &[Declared] = &[
     Declared { id: "aider", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     Declared { id: "copilot", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     Declared { id: "grok", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    // Over ACP the server rides the session, and an edit asks us through
+    // `session/request_permission`; its own reads are not checked, so only a deep build is allowed.
+    Declared { id: "codebuddy", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Its print path gets neither; ACP (`acp = true` on the backend) hands over the server and
     // its permission requests, but isn't what a run does unless the person turned it on.
     Declared { id: "devin", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },

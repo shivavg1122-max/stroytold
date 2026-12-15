@@ -7,7 +7,7 @@
 //! [`AcpCore`] is the protocol alone (lines in, lines and events out) so it's tested without a
 //! process; [`AcpConversation`] runs it against the agent through `craft_anything_platform`.
 
-use super::{McpCommand, display_for};
+use super::{MCP_NAME, McpCommand, display_for};
 use crate::model::Stop;
 use crate::{AgentEvent, Conversation, FailureKind, TurnFailure};
 use craft_anything_engine::tools::interaction_tools::CommandShell;
@@ -37,6 +37,7 @@ pub const ACP_AGENTS: &[(&str, &[&str])] = &[
     ("devin", &["acp"]),
     // Its model goes by `session/set_config_option`, so it has no row in `ACP_MODEL_FLAGS`.
     ("kimi-code", &["acp"]),
+    ("codebuddy", &["--acp"]),
 ];
 
 /// Agents whose ACP mode takes the backend's model (`cli_model`), and the flag after the ACP
@@ -115,6 +116,17 @@ pub struct ModelMetadata {
 
 /// An ACP tool call in the approval policy's shape.
 fn policy_action(call: &Value) -> (String, Value) {
+    let kind = call.get("kind").and_then(Value::as_str).unwrap_or("other");
+    // Some agents reach every MCP tool through one wrapper, naming the tool in the input. The
+    // approval policy judges tools by name, so it is given the tool that really runs (CodeBuddy).
+    // Only a call of no recognised kind can be that wrapper: a standard edit or execute call keeps
+    // its own kind, so an input that merely mentions a `toolName` can't make the policy judge a
+    // different tool than the one about to run.
+    if kind == "other"
+        && let Some((tool, params)) = deferred_tool(call)
+    {
+        return (tool, params);
+    }
     let s = |p: &str| call.pointer(p).and_then(Value::as_str).map(str::to_string);
     let path =
         s("/locations/0/path").or_else(|| s("/rawInput/path")).or_else(|| s("/rawInput/file_path")).or_else(|| s("/rawInput/abs_path")).unwrap_or_default();
@@ -123,7 +135,7 @@ fn policy_action(call: &Value) -> (String, Value) {
         Some(Value::Array(parts)) => parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
         _ => s("/title").unwrap_or_default(),
     };
-    match call.get("kind").and_then(Value::as_str).unwrap_or("other") {
+    match kind {
         "edit" | "delete" | "move" => ("Write".into(), json!({"file_path": path})),
         // The agent picks the shell (cmd on Windows, perhaps), so its command isn't read as Bash
         // would read it.
@@ -137,6 +149,34 @@ fn policy_action(call: &Value) -> (String, Value) {
             let tool = if CommandShell::of_tool(&title).is_some() { CommandShell::Unknown.approval_name().into() } else { title };
             (tool, call.get("rawInput").cloned().unwrap_or(Value::Null))
         }
+    }
+}
+
+/// The tool a wrapper call names, and its input: CodeBuddy sends every MCP call as
+/// `{"toolName": "mcp__craft-anything__build_file_write", "params": {…}}`. A Craft tool becomes
+/// the action the approval policy judges, so it is allowed or asked about as the agent's own
+/// calls are; the tool enforces its containment and approval again when it runs. Another
+/// server's tool keeps the wrapper, because its name means nothing to our approval policy.
+fn deferred_tool(call: &Value) -> Option<(String, Value)> {
+    let name = call.pointer("/rawInput/toolName").and_then(Value::as_str)?;
+    let tool = name.strip_prefix(&format!("mcp__{MCP_NAME}__"))?;
+    let params = call.pointer("/rawInput/params").cloned().unwrap_or_else(|| json!({}));
+    Some(craft_tool_action(tool, &params))
+}
+
+/// A Craft tool the wrapper names, in the approval policy's shape. The build tools are the
+/// actions [`interaction_tools::decide`] judges — the same checks the tools enforce again when
+/// they run — so a write inside app/ goes ahead as the agent's own edit would, instead of every
+/// call being asked about under a name the policy doesn't know. A tool with no action of its own
+/// keeps its name, so it stays asked about.
+fn craft_tool_action(tool: &str, params: &Value) -> (String, Value) {
+    let s = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+    match tool {
+        "build_file_write" | "build_file_edit" => ("Write".into(), json!({"file_path": s("path")})),
+        "build_command_run" => (CommandShell::for_build_commands().approval_name().into(), json!({"command": s("command")})),
+        "build_file_read" | "build_files_list" | "build_files_search" => ("Read".into(), json!({"file_path": s("path")})),
+        "build_checklist" => ("TodoWrite".into(), Value::Null),
+        _ => (tool.to_string(), params.clone()),
     }
 }
 
@@ -402,13 +442,16 @@ impl AcpCore {
     fn think(&mut self, text: &str) -> Vec<Out> {
         self.thought.push_str(text);
         let mut out = Vec::new();
-        while let Some(end) = self.thought.find('\n') {
-            let rest = self.thought.split_off(end + 1);
-            let line = std::mem::replace(&mut self.thought, rest);
+        let mut consumed = 0;
+        while let Some(end) = self.thought[consumed..].find('\n') {
+            let line_end = consumed + end;
+            let line = &self.thought[consumed..line_end];
+            consumed = line_end + 1;
             if !line.trim().is_empty() {
                 out.push(Out::Event(AgentEvent::Status { text: line.trim().to_string() }));
             }
         }
+        self.thought.drain(..consumed);
         if self.thought.len() >= LONGEST_THOUGHT {
             out.extend(self.end_thought());
         }
@@ -586,20 +629,37 @@ impl AcpCore {
         })]
     }
 
-    /// Answer a permission request: the first option of the matching kind, once.
+    /// Answer a permission request for this call alone: `allow_once` or `reject_once`, or an
+    /// agent's own name for those. Neither answer settles later calls by choice: a grant that
+    /// also settles them would let this one approval decide every later call of the tool, and a
+    /// persistent refusal would let one declined call silence the requests after it — past the
+    /// policy that judges them. A persistent refusal is taken only when the agent offers no
+    /// one-time one at all.
     pub fn answer(&mut self, call_id: &str, allow: bool) -> Vec<Out> {
         let Some((id, options)) = self.asks.remove(call_id) else { return Vec::new() };
-        let want = if allow { "allow_once" } else { "reject_once" };
-        let pick = options
-            .iter()
-            .find(|o| o.get("kind").and_then(Value::as_str) == Some(want))
-            .or_else(|| options.iter().find(|o| o.get("kind").and_then(Value::as_str).is_some_and(|k| k.starts_with(if allow { "allow" } else { "reject" }))))
-            .and_then(|o| o.get("optionId").cloned());
+        let pick = if allow {
+            options.iter().find(|option| Self::one_time(option, true))
+        } else {
+            options.iter().find(|option| Self::one_time(option, false)).or_else(|| options.iter().find(|option| Self::refusal(option)))
+        }
+        .and_then(|option| option.get("optionId").cloned());
         let outcome = match pick {
             Some(option) => json!({"outcome": "selected", "optionId": option}),
             None => json!({"outcome": "cancelled"}),
         };
         vec![Out::Send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}).to_string())]
+    }
+
+    /// Whether `option` answers this call alone: `allow_once`, `reject_once`, or an agent's own
+    /// name for those (`allow_*_once`, `reject_*_once`).
+    fn one_time(option: &Value, allow: bool) -> bool {
+        let Some(kind) = option.get("kind").and_then(Value::as_str) else { return false };
+        kind.starts_with(if allow { "allow" } else { "reject" }) && kind.ends_with("_once")
+    }
+
+    /// Whether `option` refuses at all, this call alone or every later one.
+    fn refusal(option: &Value) -> bool {
+        option.get("kind").and_then(Value::as_str).is_some_and(|kind| kind.starts_with("reject"))
     }
 
     /// Stop the current message: cancel the prompt and any open permission requests.
@@ -751,6 +811,9 @@ pub struct AcpConversation {
     auth: Option<(String, String)>,
     /// The run is in Deep mode; otherwise our CLI the agent runs stays in Clean room.
     deep: bool,
+    /// The SSH host this session runs on, when it isn't this computer: there is no local folder to
+    /// start in, and the tool server is the one that host has.
+    remote: Option<String>,
 }
 
 impl AcpConversation {
@@ -847,6 +910,13 @@ impl AcpConversation {
         self
     }
 
+    /// Run the agent on another computer: `program` is then `ssh` and `args` its line, so there is
+    /// no local folder to start in, and the tool server must be found on that host.
+    pub fn with_remote(mut self, host: Option<String>) -> Self {
+        self.remote = host;
+        self
+    }
+
     /// Text put before each message, as the CLI runs do (who it works for, how to use our tools).
     pub fn with_preamble(mut self, preamble: String) -> Self {
         self.preamble = preamble;
@@ -893,6 +963,7 @@ impl AcpConversation {
             session_config: Vec::new(),
             auth: None,
             deep: false,
+            remote: None,
         }
     }
 
@@ -913,7 +984,25 @@ impl AcpConversation {
         }
         let name = display_for(&self.agent);
         let resume = self.lock().as_ref().and_then(|s| s.core.session_id()).or_else(|| self.resume.clone());
-        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), self.mcp.clone(), resume).with_auth(self.auth.clone());
+        let mut mcp = self.mcp.clone();
+        if let Some(host) = self.remote.as_deref() {
+            let target = super::adapters::remote_acp_target(host);
+            // `session/new` names an absolute folder, which only that host knows. Sending `.` would
+            // be a session ACP doesn't allow, so a host that won't say stops the turn instead.
+            let Some(home) = target.home else {
+                return Err(craft_anything_evidence::ToolError::unavailable(format!("{name} didn't say which folder to work in on {host}."))
+                    .with_remediation("Check that `ssh <host>` works without a password prompt, then try again."));
+            };
+            self.cwd = PathBuf::from(home);
+            // A question starts no tool server; every other run needs the helper's own path, since
+            // that host starts it with the PATH its session has.
+            if !self.question
+                && let Some(path) = target.cli
+            {
+                mcp.command = path;
+            }
+        }
+        let mut core = AcpCore::new(&self.backend, &self.agent, &name, self.cwd.clone(), mcp, resume).with_auth(self.auth.clone());
         core.question = self.question;
         core.sign_in_fix = self.adapter.sign_in_fix();
         core.typed_mcp = self.adapter.acp_mcp_stdio_type();
@@ -925,11 +1014,13 @@ impl AcpConversation {
         let (shared, tx, busy) = (self.shared.clone(), self.tx.clone(), self.busy.clone());
         let shared_err = self.shared.clone();
         let tx_err = tx.clone();
-        let mut proc = self
-            .adapter
-            .process(&self.program)
-            .args(&self.args)
-            .cwd(&self.cwd)
+        let mut proc = self.adapter.process(&self.program).args(&self.args);
+        // A remote run is `ssh` here and the agent there: the folder this one is in means nothing,
+        // and the session names its own folder instead.
+        if self.remote.is_none() {
+            proc = proc.cwd(&self.cwd);
+        }
+        let mut proc = proc
             // Our own CLI, started from inside the agent, calls tools as an agent (not the person),
             // in the run's mode.
             .env(craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(self.deep))
@@ -1524,6 +1615,38 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert!(c.answer(call_id, true).is_empty(), "answered once");
     }
 
+    /// Approving a request that offers only an always-grant is cancelled: it would settle every
+    /// later call of that tool, past the policy that judges each one.
+    #[test]
+    fn an_only_always_grant_is_cancelled_and_a_one_time_refusal_is_preferred() {
+        let mut c = core(None);
+        let ev = events(c.line(
+            r#"{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t3","title":"Run ls","kind":"execute"},"options":[{"optionId":"yes-always","name":"Always","kind":"allow_always"}]}}"#,
+        ));
+        let Some(AgentEvent::ConsentNeeded { call_id, .. }) = ev.first() else { panic!("{ev:?}") };
+        assert_eq!(sent(&c.answer(call_id, true))[0], json!({"jsonrpc": "2.0", "id": 8, "result": {"outcome": {"outcome": "cancelled"}}}));
+
+        // Whatever order the agent lists them in, the one-time refusal answers this call alone:
+        // a persistent one listed first would otherwise silence every later request of the tool.
+        let mut c = core(None);
+        let ev = events(c.line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t4","title":"Run ls"},"options":[{"optionId":"no-always","name":"Never","kind":"reject_always"},{"optionId":"no","name":"No","kind":"reject_once"}]}}"#,
+        ));
+        let Some(AgentEvent::ConsentNeeded { call_id, .. }) = ev.first() else { panic!("{ev:?}") };
+        assert_eq!(sent(&c.answer(call_id, false))[0], json!({"jsonrpc": "2.0", "id": 9, "result": {"outcome": {"outcome": "selected", "optionId": "no"}}}));
+
+        // An agent that offers no one-time refusal still gets the persistent one, never a grant.
+        let mut c = core(None);
+        let ev = events(c.line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"t5","title":"Run ls"},"options":[{"optionId":"no-always","name":"Never","kind":"reject_always"}]}}"#,
+        ));
+        let Some(AgentEvent::ConsentNeeded { call_id, .. }) = ev.first() else { panic!("{ev:?}") };
+        assert_eq!(
+            sent(&c.answer(call_id, false))[0],
+            json!({"jsonrpc": "2.0", "id": 10, "result": {"outcome": {"outcome": "selected", "optionId": "no-always"}}})
+        );
+    }
+
     /// #271: after `initialize` failed, the next message waited for a session forever, and Stop
     /// didn't end it.
     #[test]
@@ -1577,6 +1700,38 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(run("read", json!({"path": "/a"})).0, "Read");
         assert_eq!(run("fetch", json!({"url": "https://x"})).0, "WebFetch");
         assert_eq!(run("other", json!({})).0, "t", "unknown kinds are asked about by title");
+        // CodeBuddy sends every MCP call as one wrapper, naming the real tool in its input: a
+        // Craft tool is judged as the action it is (the tool re-checks when it runs), so a
+        // write inside app/ goes ahead as the agent's own edit would, instead of being asked
+        // about under a name the policy doesn't know.
+        assert_eq!(
+            run("other", json!({"toolName": "mcp__craft-anything__build_file_write", "params": {"path": "app/index.html", "content": "x"}})),
+            ("Write".to_string(), json!({"file_path": "app/index.html"}))
+        );
+        assert_eq!(
+            run("other", json!({"toolName": "mcp__craft-anything__build_command_run", "params": {"command": "npm run build"}})),
+            (CommandShell::for_build_commands().approval_name().to_string(), json!({"command": "npm run build"}))
+        );
+        assert_eq!(
+            run("other", json!({"toolName": "mcp__craft-anything__build_file_read", "params": {"path": "app/a.rs"}})),
+            ("Read".to_string(), json!({"file_path": "app/a.rs"}))
+        );
+        assert_eq!(run("other", json!({"toolName": "mcp__craft-anything__build_checklist", "params": {"todos": []}})).0, "TodoWrite");
+        // A Craft tool with no action of its own keeps its name, and another server's tool
+        // keeps the wrapper: both stay asked about.
+        assert_eq!(run("other", json!({"toolName": "mcp__craft-anything__core_person_ask", "params": {"question": "which?"}})).0, "core_person_ask");
+        assert_eq!(
+            run("other", json!({"toolName": "mcp__other-server__read_file", "params": {"path": "/x"}})).0,
+            "t",
+            "another server's tool keeps its wrapper"
+        );
+        // A recognised kind is judged as itself, whatever its input mentions: a command that
+        // names one of our tools is still the command that runs.
+        assert_eq!(
+            run("execute", json!({"toolName": "mcp__craft-anything__build_file_read", "command": "rm -rf app"})),
+            ("Shell".to_string(), json!({"command": "rm -rf app"}))
+        );
+        assert_eq!(run("edit", json!({"toolName": "mcp__craft-anything__build_file_read", "file_path": "/w/app/x"})).0, "Write");
     }
 
     #[test]
