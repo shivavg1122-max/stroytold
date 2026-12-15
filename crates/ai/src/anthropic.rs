@@ -80,12 +80,16 @@ impl Anthropic {
 
     /// The request body for one streamed turn.
     pub fn body(&self, req: &TurnRequest<'_>) -> Value {
+        // A streamed answer can include empty text, and trimming old reasoning can empty a
+        // whole turn. The Messages API refuses either when it is sent back as input.
+        let messages: Vec<_> =
+            req.messages.iter().map(message_json).filter(|message| message["content"].as_array().is_some_and(|content| !content.is_empty())).collect();
         let mut body = json!({
             "model": self.model,
             "max_tokens": req.max_tokens,
             "stream": true,
             "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
-            "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),
+            "messages": messages,
             // Summarising or trimming earlier turns, or a resumed build's new system prompt, changes
             // what an earlier thinking block was written after; the API then drops that block
             // and the ones after it instead of refusing the whole request (#1585).
@@ -179,6 +183,7 @@ pub fn message_json(m: &Msg) -> Value {
         .iter()
         .filter_map(|b| {
             Some(match b {
+                Block::Text { text } if text.is_empty() => return None,
                 Block::Text { text } => json!({"type": "text", "text": text}),
                 Block::Thinking { thinking, signature } => json!({"type": "thinking", "thinking": thinking, "signature": signature}),
                 Block::RedactedThinking { data } => json!({"type": "redacted_thinking", "data": data}),
@@ -557,6 +562,80 @@ mod tests {
         assert_eq!(r.usage, Usage { input_tokens: 10, output_tokens: 7, cache_read_tokens: 4, cache_write_tokens: 0 });
         assert_eq!(r.message.blocks[0], Block::Thinking { thinking: "hmm".into(), signature: "sig".into() });
         assert_eq!(r.message.tool_uses(), vec![("t1".into(), "x".into(), json!({"a": 1}))]);
+    }
+
+    /// Original synthetic events following the Messages streaming format:
+    /// https://platform.claude.com/docs/en/build-with-claude/streaming
+    #[test]
+    fn empty_streamed_text_is_not_sent_back_with_tool_results() {
+        let events = [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"","signature":"test-signature"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"read-1","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"notes.txt\"}"}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ];
+        let mut state = StreamState::default();
+        for event in events {
+            state.apply(&SseEvent { event: None, data: event.to_string() }, &mut |_| {}).unwrap();
+        }
+        let answer = state.finish("test-model").unwrap();
+        let messages = vec![
+            Msg::user_text("Read the notes"),
+            answer.message,
+            Msg { role: Speaker::User, blocks: vec![Block::ToolResult { tool_use_id: "read-1".into(), content: String::new(), is_error: false }] },
+        ];
+        let body = Anthropic::new(None, "test-key".into(), "test-model").body(&TurnRequest {
+            system: "s",
+            messages: &messages,
+            tools: &[],
+            effort: Effort::High,
+            max_tokens: 100,
+            tag: Default::default(),
+        });
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type":"thinking","thinking":"","signature":"test-signature"},
+                {"type":"tool_use","id":"read-1","name":"read_file","input":{"path":"notes.txt"}}
+            ]),
+            "omit empty text, but preserve signed thinking and the tool call exactly"
+        );
+        assert_eq!(body["messages"][2]["content"][0]["content"], "", "an empty tool result is valid");
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "read-1");
+        assert_eq!(body["messages"][2]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn a_trimmed_reasoning_only_turn_is_omitted_from_the_next_request() {
+        let mut messages = vec![
+            Msg::user_text("Build the project"),
+            Msg { role: Speaker::Assistant, blocks: vec![Block::Thinking { thinking: "old plan".into(), signature: "old-signature".into() }] },
+            Msg::user_text("Continue"),
+        ];
+        for _ in 0..crate::context::KEEP_RECENT / 2 {
+            messages.push(Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "Step complete".into() }] });
+            messages.push(Msg::user_text("Continue"));
+        }
+        assert_eq!(crate::context::trim_old(&mut messages), 1);
+        let body = Anthropic::new(None, "test-key".into(), "test-model").body(&TurnRequest {
+            system: "s",
+            messages: &messages,
+            tools: &[],
+            effort: Effort::High,
+            max_tokens: 100,
+            tag: Default::default(),
+        });
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), messages.len() - 1, "a turn left with no content must not be replayed");
+        assert!(sent.iter().all(|m| !m["content"].as_array().unwrap().is_empty()));
+        assert_eq!(sent[0]["content"][0]["text"], "Build the project");
+        assert_eq!(sent[1]["content"][0]["text"], "Continue");
+        assert_eq!(sent[2]["content"][0]["text"], "Step complete");
     }
 
     #[test]

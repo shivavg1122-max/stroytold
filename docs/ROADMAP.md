@@ -952,6 +952,8 @@ been run live.
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
+- [x] Keep empty streamed text blocks and turns emptied by context trimming out of Claude API
+      requests, retaining signed thinking, tool calls and empty tool results
 - [x] Show the wait and attempt count during temporary builder failures, then explain how to
       continue the saved project if all three retries fail (#2502)
 - [x] `rebuild --backend <an API backend>` still adds the first agent app it finds to the person's
