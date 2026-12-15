@@ -105,7 +105,7 @@ impl Drop for SiteBrowser {
         if let Some(id) = self.own_tab.as_ref().filter(|_| !self.tab_closed.load(Ordering::SeqCst)) {
             let dl = Deadline::new(Duration::from_secs(3), crate::tool::CancelToken::default());
             if let Err(e) = browser_call(&self.endpoint, "Target.closeTarget", json!({"targetId": id}), &dl) {
-                log::warn!("couldn't close the study tab in your browser: {}", e.message);
+                log::warn!("couldn't close the study tab in your browser: {:?} ({:?})", e.code, e.category);
             }
         }
     }
@@ -558,6 +558,20 @@ pub fn page_health(events: &[CdpEvent]) -> Value {
     health
 }
 
+fn or_logged<T>(what: &str, result: Result<T, ToolError>) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(e) => {
+            log::warn!("couldn't {what}: {:?} ({:?})", e.code, e.category);
+            None
+        }
+    }
+}
+
+fn note_failure<T>(what: &str, result: Result<T, ToolError>) {
+    or_logged(what, result);
+}
+
 /// Evaluate one of our own read-only scripts in the page and return its JSON value.
 pub(crate) fn eval(client: &mut CdpClient, script: &str, dl: &Deadline) -> Result<Value, ToolError> {
     let r = client.call("Runtime.evaluate", json!({"expression": script, "returnByValue": true, "awaitPromise": true}), None, dl)?;
@@ -708,12 +722,12 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             let i = c.get("index").and_then(Value::as_u64).unwrap_or(n as u64).to_string();
             ctx.report(Some(n as f32 / found.len().max(1) as f32), format!("Opening {}…", c.get("label").and_then(Value::as_str).unwrap_or("a control")));
             let before = eval(&mut client, &STATE_JS.replace("__I__", &i), &dl)?;
-            let _ = eval(&mut client, &REMEMBER_TAB_JS.replace("__I__", &i), &dl);
+            note_failure("remember the selected tab", eval(&mut client, &REMEMBER_TAB_JS.replace("__I__", &i), &dl));
             if eval(&mut client, &CLICK_STATE_JS.replace("__I__", &i), &dl)? != true {
                 continue;
             }
             settle(&mut client, 700)?;
-            let after = eval(&mut client, &STATE_JS.replace("__I__", &i), &dl).unwrap_or(Value::Null);
+            let after = or_logged("read the state after the click", eval(&mut client, &STATE_JS.replace("__I__", &i), &dl)).unwrap_or(Value::Null);
             let changed = state_change(&before, &after);
             let mut row = json!({"index": n, "kind": c.get("kind"), "label": c.get("label"), "changed": changed});
             if !changed.contains(&"address changed") {
@@ -731,11 +745,11 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             if after["url"].as_str().is_some_and(|u| u != start) {
                 let _ = navigate(&mut client, &start, p.width, 900, 800, &dl)?;
                 // The page reloaded: its marks are gone, so mark the toggles again.
-                let _ = eval(&mut client, &FIND_STATES_JS.replace("__MAX__", &p.max_states.to_string()), &dl);
+                note_failure("mark the toggles again", eval(&mut client, &FIND_STATES_JS.replace("__MAX__", &p.max_states.to_string()), &dl));
             } else if after["expanded"] == "true" || after["open"] == true {
-                let _ = eval(&mut client, &CLICK_STATE_JS.replace("__I__", &i), &dl);
+                note_failure("close the toggle", eval(&mut client, &CLICK_STATE_JS.replace("__I__", &i), &dl));
             } else if changed.contains(&"tab selected") {
-                let _ = eval(&mut client, &RESELECT_TAB_JS.replace("__I__", &i), &dl);
+                note_failure("reselect the tab", eval(&mut client, &RESELECT_TAB_JS.replace("__I__", &i), &dl));
             }
             settle(&mut client, 300)?;
             states.push(row);
@@ -1007,7 +1021,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let mut client = page_client(&site, &dl)?;
     // A site that didn't open leaves the browser on its own error page (or a blank one), which
     // would be captured as if it were the site (#158).
-    let here = eval(&mut client, "location.href", &dl).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let here = or_logged("read the address", eval(&mut client, "location.href", &dl)).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     if here.is_empty() || here.starts_with("chrome-error:") || here == "about:blank" {
         cleanup(&mut client, &dl);
         return Err(ToolError::new(ErrorCode::NotFound, "The website didn't open, so there's nothing to capture: the browser is showing its own error page.")
@@ -1023,7 +1037,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let r = capture_into(ctx, &mut client, &out, &p, &dl);
     // Leave the page at the first (usually desktop) width for the tools that follow.
     if let Some(w) = p.widths.first() {
-        let _ = set_viewport(&mut client, *w, 900, &dl);
+        note_failure("restore the viewport", set_viewport(&mut client, *w, 900, &dl));
     }
     cleanup(&mut client, &dl);
     let (mut blueprint, shots, html) = r?;
@@ -1149,7 +1163,7 @@ fn capture_into(ctx: &Ctx<'_>, client: &mut CdpClient, out: &Path, p: &CapturePa
         set_viewport(client, w, 900, dl)?;
         settle(client, 900)?;
         // A page that can't be scrolled through is still photographed as it is.
-        let _ = eval(client, REVEAL_JS, dl);
+        note_failure("scroll through the page", eval(client, REVEAL_JS, dl));
         if i == 0 {
             // The blueprint is read at the first width, where the layout is the reference one.
             blueprint = eval(client, BLUEPRINT_JS, dl)?;
@@ -1939,5 +1953,48 @@ for (const t of tabs) t.onclick = () => tabs.forEach(o => o.setAttribute('aria-s
         assert!(values("backgrounds").contains(&"#f5f2ec".to_string()), "{:?}", values("backgrounds"));
         assert!(values("backgrounds").contains(&"#1e66f580".to_string()), "{:?}", values("backgrounds"));
         assert_eq!(values("text_colors"), ["#2d2b26"]);
+    }
+
+    thread_local! {
+        static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct WarningCapture;
+
+    impl log::Log for WarningCapture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            if record.level() == log::Level::Warn {
+                WARNINGS.with(|w| w.borrow_mut().push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// A failed best-effort step logs its operation, code and category, never the error's own text,
+    /// which can carry page content (AGENTS.md rule 20), and the capture carries on without it.
+    #[test]
+    fn failed_capture_steps_log_no_error_text() {
+        static CAPTURE: WarningCapture = WarningCapture;
+        // This is the only test in the engine crate that installs a logger.
+        log::set_logger(&CAPTURE).expect("no other logger is installed in the engine tests");
+        log::set_max_level(log::LevelFilter::Warn);
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let secret = "reading the page failed: ReferenceError: hunter2-session-token is not defined";
+        let failing = || -> Result<u8, super::ToolError> { Err(super::ToolError::new(super::ErrorCode::ProgramFailed, secret)) };
+        let expected = failing().unwrap_err();
+        assert_eq!(super::or_logged("read the address", failing()), None);
+        super::note_failure("scroll through the page", failing());
+        assert_eq!(super::or_logged("fine", Ok::<_, super::ToolError>(7)), Some(7));
+        let lines = WARNINGS.with(|w| w.borrow().clone());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, what) in lines.iter().zip(["read the address", "scroll through the page"]) {
+            assert!(line.contains(what), "{line}");
+            assert!(line.contains(&format!("{:?}", expected.code)), "{line}");
+            assert!(line.contains(&format!("{:?}", expected.category)), "{line}");
+            assert!(!line.contains("hunter2") && !line.contains("ReferenceError"), "{line}");
+        }
     }
 }
