@@ -1019,6 +1019,7 @@ impl egui::Widget for ProgressBar {
 pub struct Spinner {
     size: Option<f32>,
     color: Option<Color32>,
+    fraction: Option<f32>,
 }
 
 impl Spinner {
@@ -1035,14 +1036,37 @@ impl Spinner {
         self.color = Some(color);
         self
     }
+
+    /// How far it has got, 0 to 1: a still ring filled that far, clockwise from the top, as
+    /// [`ProgressBar`] does along a line.
+    pub fn fraction(mut self, fraction: f32) -> Self {
+        self.fraction = Some(fraction);
+        self
+    }
 }
 
 impl egui::Widget for Spinner {
     fn ui(self, ui: &mut Ui) -> Response {
         let size = self.size.unwrap_or_else(|| ui.style().spacing.interact_size.y);
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
-        if ui.is_rect_visible(rect) {
+        let fraction = self.fraction.filter(|f| f.is_finite()).map(|f| f.clamp(0.0, 1.0));
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::Role::ProgressIndicator);
+            info.value = fraction.map(|f| f64::from(f) * 100.0);
+            info
+        });
+        if let Some(f) = fraction {
+            if ui.is_rect_visible(rect) {
+                let color = self.color.unwrap_or_else(|| ui.visuals().selection.bg_fill);
+                let radius = (rect.height().min(rect.width()) / 2.0) - 2.0;
+                ui.painter().circle_stroke(rect.center(), radius, Stroke::new(3.0, ui.visuals().extreme_bg_color));
+                if f > 0.0 {
+                    let turn = std::f32::consts::TAU * f;
+                    let points = (0..=64).map(|i| rect.center() + radius * Vec2::angled(turn * i as f32 / 64.0 - std::f32::consts::FRAC_PI_2)).collect();
+                    ui.painter().add(egui::Shape::line(points, Stroke::new(3.0, color)));
+                }
+            }
+        } else if ui.is_rect_visible(rect) {
             let color = self.color.unwrap_or_else(|| ui.visuals().strong_text_color());
             let radius = (rect.height().min(rect.width()) / 2.0) - 2.0;
             let n_points = (radius.round() as u32).clamp(8, 128);

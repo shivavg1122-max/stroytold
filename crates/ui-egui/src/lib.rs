@@ -49,7 +49,7 @@ pub mod usage;
 pub mod widgets;
 pub mod workbench;
 
-use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected};
+use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected, PlanAccount};
 use craft_anything_engine::evidence::{ErrorCode, Evidence, ToolError, Unknown};
 use craft_anything_engine::tools::site_sign_in::{self, SIGN_IN_TOOL, SIGN_OUT_TOOL};
 use craft_anything_engine::{CallOptions, Caller, Consent, Effects, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
@@ -639,6 +639,17 @@ pub struct CraftApp {
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
+    /// The model each project's builder uses and its plan's limits, as its latest run said.
+    pub now_using: std::collections::HashMap<PathBuf, usage::NowUsing>,
+    /// The same for the chat.
+    pub chat_using: usage::NowUsing,
+    /// Each account's plan limits, as last reported.
+    pub plans: std::collections::BTreeMap<PlanAccount, usage::NowUsing>,
+    plan_at_start: Option<std::sync::mpsc::Receiver<(PlanAccount, Vec<craft_anything_ai::PlanLimit>)>>,
+    /// Set until the AIs are known, and so whose plans to read.
+    plan_wanted: Option<egui::Context>,
+    /// Effort choices still being saved, by job, with their AI.
+    effort_saves: std::collections::BTreeMap<u64, String>,
     /// The latest saved build attempt a run reported, kept so a late TurnDone carries the
     /// attempt from when the run saved it, not when the UI received the event.
     usage_attempt: std::collections::HashMap<PathBuf, u64>,
@@ -848,6 +859,12 @@ impl CraftApp {
             usage: Default::default(),
             session_usage: Default::default(),
             last_run: Default::default(),
+            now_using: Default::default(),
+            chat_using: Default::default(),
+            plans: Default::default(),
+            plan_at_start: None,
+            plan_wanted: None,
+            effort_saves: Default::default(),
             usage_attempt: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
@@ -1843,8 +1860,16 @@ impl CraftApp {
     fn select_backend(&mut self, name: Option<String>) {
         if self.state.backend != name {
             self.state.backend = name;
+            // Its model was the last AI's.
+            self.chat_using = usage::NowUsing::default();
             if let Some(mut c) = self.conversation.take() {
                 c.stop();
+                // Its last words were the last: nothing is left to say a reply has ended.
+                for item in &mut self.state.chat {
+                    if let ChatItem::Assistant { streaming, .. } = item {
+                        *streaming = false;
+                    }
+                }
             }
         }
     }
@@ -1886,6 +1911,7 @@ impl CraftApp {
             match started {
                 Ok(c) => {
                     self.conversation = Some(c);
+                    self.chat_using = usage::NowUsing::default();
                     self.conversation_detaches = detach_workspace;
                 }
                 // The AI that was picked didn't start (it may be turned off), so the error is the
@@ -1941,6 +1967,60 @@ impl CraftApp {
         self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || self.runs.any_busy()
     }
 
+    /// Read the plan's limits once the AIs are known, so they show before the first turn.
+    pub fn read_plan_at_start(&mut self, ctx: &egui::Context) {
+        self.plan_wanted = Some(ctx.clone());
+    }
+
+    /// Ask each account a local Claude Code AI is signed in to, then take the answers in.
+    fn poll_plan_at_start(&mut self) {
+        if !self.backends.is_empty()
+            && let Some(ctx) = self.plan_wanted.take()
+        {
+            let mut accounts = std::collections::BTreeMap::new();
+            for b in &self.backends {
+                if let Some(account) = self.account_of(Some(&b.name)) {
+                    accounts.entry(account).or_insert_with(|| (b.clone(), self.backend_options.get(&b.name).cloned().unwrap_or_default()));
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new().name("plan-at-start".into()).spawn(move || {
+                for (account, (config, options)) in accounts {
+                    if let Some(limits) = craft_anything_ai::cli_agents::plan::now(&config, &options)
+                        && tx.send((account, limits)).is_ok()
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+            self.plan_at_start = started.ok().map(|_| rx);
+        }
+        while let Some((account, limits)) = self.plan_at_start.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.plans.entry(account).or_default().observe_start(limits);
+        }
+    }
+
+    /// Whose plan the AI called `ai` runs on; `None` when it isn't Claude Code on this computer.
+    fn account_of(&self, ai: Option<&str>) -> Option<PlanAccount> {
+        let b = self.backends.iter().find(|b| Some(b.name.as_str()) == ai)?;
+        let here = b.ssh_host.as_deref().is_none_or(str::is_empty);
+        let options = self.backend_options.get(&b.name).cloned().unwrap_or_default();
+        (here && builders::is_claude_code(b)).then(|| PlanAccount::of(&options))
+    }
+
+    /// File news of a plan under the account it says it is about.
+    fn observe_plan(&mut self, e: &AgentEvent) {
+        if let AgentEvent::PlanUse { account: Some(account), .. } = e {
+            self.plans.entry(account.clone()).or_default().observe(e);
+        }
+    }
+
+    /// The plan limits to show beside the AI called `ai`: its own account's, or none.
+    pub(crate) fn plan_for(&self, ai: Option<&str>) -> usage::NowUsing {
+        let limits = self.account_of(ai).and_then(|a| self.plans.get(&a)).map(|p| p.limits.clone()).unwrap_or_default();
+        usage::NowUsing { limits, ..Default::default() }
+    }
+
     fn poll_conversation(&mut self) {
         let Some(c) = self.conversation.as_mut() else { return };
         let events = c.poll();
@@ -1950,6 +2030,8 @@ impl CraftApp {
         self.raw.record(&raw_view::console_agent(self.state.backend.as_deref()), &events);
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
+            self.chat_using.observe(&e);
+            self.observe_plan(&e);
             match e {
                 // A chat answer's tool may have saved or forgotten a sign-in, and no job ends for it.
                 AgentEvent::ToolFinished { .. } => {
@@ -2055,7 +2137,7 @@ impl CraftApp {
         }
         self.backends_read = read;
         if self.state.backend.as_ref().is_some_and(|n| !backends.iter().any(|c| &c.name == n)) {
-            self.state.backend = None;
+            self.select_backend(None);
         }
         self.backends = backends;
         // While role choices are being saved, or when this read was started before the last save
@@ -2094,6 +2176,7 @@ impl CraftApp {
             self.refresh_projects();
         }
         let checked_agent = self.agent_connection_jobs.remove(&job);
+        self.effort_saves.remove(&job);
         let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
         if let Some(name) = &model_save {
             self.model_save_jobs.remove(name);
@@ -2577,6 +2660,7 @@ impl CraftApp {
             ctx.open_url(egui::OpenUrl::new_tab(url));
         }
         guard("conversation", || self.poll_conversation());
+        self.poll_plan_at_start();
         guard("rebuild", || self.poll_run());
         guard("pins", || self.poll_pins(ctx));
         // Back from another window: projects may have been added, moved or removed meanwhile.
@@ -3841,5 +3925,68 @@ mod backend_snapshot_tests {
             app2.state.chat.iter().any(|item| matches!(item, ChatItem::User(t) if t == "First workbench")),
             "switching conversation mode must not clear existing chat history"
         );
+    }
+}
+
+#[cfg(test)]
+mod plan_news_tests {
+    use super::*;
+
+    /// Each poll hands out the next batch.
+    struct Answer(Vec<Vec<AgentEvent>>);
+
+    impl Conversation for Answer {
+        fn send(&mut self, _text: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            if self.0.is_empty() { Vec::new() } else { self.0.remove(0) }
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            !self.0.is_empty()
+        }
+    }
+
+    /// An answer or a build that was queued, or outlived a change in Settings, still reports the
+    /// account it ran on.
+    #[test]
+    fn news_of_a_plan_is_filed_under_the_account_it_names() {
+        let old = PlanAccount { folder: Some("~/old".into()), command: None };
+        let limit = craft_anything_ai::PlanLimit { kind: "session".into(), scope: None, used_percent: 42.0, resets_at: None };
+        let news = AgentEvent::PlanUse { limits: vec![limit], complete: true, account: Some(old.clone()) };
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.conversation = Some(Box::new(Answer(vec![vec![news]])));
+        app.poll_conversation();
+        assert_eq!(app.plans.keys().collect::<Vec<_>>(), [&old]);
+    }
+    #[test]
+    fn the_reported_model_goes_with_its_ai() {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.state.backend = Some("Claude".into());
+        app.chat_using.model = Some("claude-opus-5-5".into());
+        app.choose_backend(app.state.backend.clone());
+        assert!(app.chat_using.model.is_some(), "the same AI keeps it");
+        app.choose_backend(None);
+        assert_eq!(app.chat_using.model, None);
+    }
+    #[test]
+    fn an_ai_that_is_gone_takes_its_conversation_with_it() {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.state.backend = Some("Gone".into());
+        app.conversation = Some(Box::new(Answer(Vec::new())));
+        app.state.chat.push(ChatItem::Assistant { text: "Half an ans".into(), backend: None, streaming: true });
+        let snapshot = BackendSnapshot {
+            read: app.backends_read + 1,
+            backends: Vec::new(),
+            builder: None,
+            extractor: None,
+            options: Default::default(),
+            replaced: Default::default(),
+            missing_key: Default::default(),
+        };
+        app.handle_done(jobs::Finished { job: 1, result: Ok(Done::Backends(snapshot)) });
+        assert!(app.state.backend.is_none());
+        assert!(app.conversation.is_none());
+        assert!(!app.state.chat.iter().any(|i| matches!(i, ChatItem::Assistant { streaming: true, .. })), "nothing more is coming");
     }
 }

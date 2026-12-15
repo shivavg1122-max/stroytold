@@ -95,6 +95,7 @@ rustc-demangle = "0.1"
 wasmparser = { version = "0.261", default-features = false, features = ["std", "validate", "features", "component-model", "simd"] }
 wasmprinter = { version = "0.261", default-features = false, features = ["component-model"] }
 regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

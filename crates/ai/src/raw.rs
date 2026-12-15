@@ -230,7 +230,11 @@ impl RawLog {
                         self.settle_reply();
                         reply_grew = false;
                     }
-                    self.close_reply();
+                    // News of the model and the plan comes in at any moment, and a secret cut in
+                    // two there would not be recognised.
+                    if !matches!(other, AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. }) {
+                        self.close_reply();
+                    }
                     self.record_other(other);
                 }
             }
@@ -248,6 +252,11 @@ impl RawLog {
             }
             AgentEvent::PlanUpdated { steps } => {
                 self.push(RawKind::Note, None, None, &scrub_json(&serde_json::json!({"checklist": steps})));
+            }
+            AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. } => {
+                if let Some((_, text)) = crate::rebuild::activity::agent_line(e) {
+                    self.push(RawKind::Note, None, None, &text);
+                }
             }
             AgentEvent::ToolStarted { call_id, tool, input } => {
                 let text = scrub_json(input);
@@ -408,6 +417,13 @@ mod tests {
 
     fn texts(log: &RawLog) -> Vec<(RawKind, String)> {
         log.entries().map(|e| (e.kind, e.text.clone())).collect()
+    }
+
+    #[test]
+    fn news_of_the_plan_never_cuts_a_reply() {
+        let mut log = RawLog::new("Claude");
+        log.record(&[delta("Let me "), AgentEvent::PlanUse { limits: Vec::new(), complete: false, account: None }, delta("look.")]);
+        assert!(texts(&log).contains(&(RawKind::Received, "Let me look.".into())), "{:?}", texts(&log));
     }
 
     #[test]

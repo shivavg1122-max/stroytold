@@ -147,6 +147,7 @@ const ACTIONS: &[Action] = &[
     a("set_requests_per_minute", "set an API backend's request rate",            Cli("ai request-rate <name> <requests-per-minute>")),
     a("set_tool_list",       "choose an API builder's tool list",              Cli("ai tools <name> <auto|lean|full>")),
     a("set_effort",          "change how hard an AI thinks",                   Cli("ai effort <name> <level>")),
+    a("save_model_bar",      "choose the model and effort in a prompt box",    Cli("ai model <name> <model>")),
     a("pick_agent_model",    "list an agent's visible models and thinking depths", Tool(&["ai_models_list"])),
     a("reload_agent_model",  "reload model-specific thinking choices",         Tool(&["ai_models_list"])),
     a("set_agent_model",     "choose an agent's model and thinking depth",     Tool(&["ai_model_set"])),
@@ -180,6 +181,9 @@ const ACTIONS: &[Action] = &[
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
+    ("read_plan_at_start", "asks for the plan's limits when the desktop app opens, to show them"),
+    ("poll_plan_at_start", "takes that answer in"),
+    ("observe_plan", "files news of a plan's limits under its account"),
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
     ("question_done", "shows the rebuild_question_ask result for ask_about_build"),

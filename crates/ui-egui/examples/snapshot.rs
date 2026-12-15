@@ -260,7 +260,23 @@ fn main() {
             let mut u = craft_anything_engine::workspace::ProjectUsage { work_ms: 725_000, ..Default::default() };
             u.add_turn(1_180_000, 42_000, Some(3.21), true);
             if let Some(root) = a.workspace.as_ref().map(|w| w.root.clone()) {
-                a.usage.insert(root, craft_anything_ui_egui::usage::ProjectClock { saved: u.clone(), since: None, unreadable: false });
+                a.usage.insert(root.clone(), craft_anything_ui_egui::usage::ProjectClock { saved: u.clone(), since: None, unreadable: false });
+                // The model and the plan's limits, under the prompt box.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let limit =
+                    |kind: &str, used_percent, left| craft_anything_ai::PlanLimit { kind: kind.into(), scope: None, used_percent, resets_at: Some(now + left) };
+                let limits = vec![limit("session", 84.0, 7_800), limit("weekly_all", 31.0, 4 * 86_400)];
+                a.now_using.insert(root, craft_anything_ui_egui::usage::NowUsing { model: Some("claude-opus-5-5".into()), ..Default::default() });
+                a.plans.entry(Default::default()).or_default().limits = limits;
+                a.backends = vec![craft_anything_ai::BackendConfig {
+                    name: "Claude Code".into(),
+                    kind: craft_anything_ai::BackendKind::AgentCli,
+                    model: "claude-code".into(),
+                    base_url: None,
+                    ssh_host: None,
+                    enabled: true,
+                }];
+                a.builder = Some("Claude Code".into());
             }
             a.session_usage = u;
             a

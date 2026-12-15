@@ -26,6 +26,8 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
         }
         // For logs and the Raw tab, not the conversation.
         AgentEvent::Output { .. } | AgentEvent::Raw { .. } => {}
+        // Shown under the prompt box (`usage::NowUsing`).
+        AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. } => {}
         // Native checklists belong to the project's plan card, not a running tool row.
         AgentEvent::PlanUpdated { .. } => {}
         AgentEvent::Status { text } => {
@@ -144,6 +146,8 @@ pub fn ask_screen(app: &mut CraftApp, ui: &mut Ui) {
         ui,
         |ui| {
             target_card(app, ui);
+            ui.add_space(theme::space::LG);
+            app.plan_for(app.state.backend.as_deref()).show_limits(ui);
         },
     );
     egui::CentralPanel::default().frame(egui::Frame::new().fill(t.canvas).inner_margin(PANE_MARGIN)).show(ui, |ui| {
@@ -351,7 +355,8 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
                 .filter_map(|i| if let ChatItem::User(text) = i { Some(crate::prompt_box::Prompt { text: text.clone(), pictures: Vec::new() }) } else { None })
                 .collect()
         };
-        let out = crate::prompt_box::show(
+        let mut models = app.model_bar(app.state.backend.as_deref(), app.chat_using.model.clone(), tr("Used from your next new chat."));
+        let out = crate::prompt_box::show_with(
             ui,
             &mut app.state.input,
             &[],
@@ -370,13 +375,15 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
                 history: Some(&history),
                 font_size: if dense { 14.0 } else { 16.0 },
             },
+            |ui| models.show(ui),
         );
+        app.save_model_bar(models);
         if out.stop {
             app.stop();
         }
         // One answer at a time; a turned-off choice keeps the question for after recovery too.
         // Enter can request a send even when the prompt box's Send button is hidden.
-        if out.send && !answering && !disabled {
+        if out.send && !answering && !disabled && !app.saving_ai(app.state.backend.as_deref()) {
             let text = std::mem::take(&mut app.state.input);
             app.send(&text, !dense);
         }

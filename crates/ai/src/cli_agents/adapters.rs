@@ -259,6 +259,12 @@ pub trait AgentAdapter: Send + Sync {
     fn sign_in_fix(&self) -> Option<String> {
         None
     }
+    /// How much of the plan it's signed in to is used, asked of `program` without a message to a
+    /// model; given up when `finished` is set. Only called once its stream said it can tell
+    /// ([`StreamParser::reports_plan`]). `None`: it has no plan, or couldn't say.
+    fn plan_use(&self, _program: &str, _finished: &Arc<AtomicBool>) -> Option<Vec<plan::PlanLimit>> {
+        None
+    }
     /// The arguments that stop one run once it has spent `usd` (R5.3), for an agent that takes such
     /// a cap. `None`: it takes none, and is only checked between turns.
     fn budget_args(&self, _usd: f64) -> Option<Vec<String>> {
@@ -474,6 +480,13 @@ fn session_full(v: &Value) -> bool {
     v.get("result").and_then(Value::as_str).is_some_and(|r| r.trim().starts_with(SESSION_FULL))
 }
 
+/// The event for a model the stream names, when it isn't the one already said.
+fn model_news(p: &mut StreamParser, named: Option<&Value>) -> Option<AgentEvent> {
+    let model = plan::new_model(p.model.as_deref(), named.and_then(Value::as_str)?)?;
+    p.model = Some(model.clone());
+    Some(AgentEvent::ModelInUse { model })
+}
+
 /// Claude Code in headless mode (flags checked against `claude --help`).
 #[derive(Default)]
 pub struct ClaudeCode {
@@ -592,6 +605,8 @@ impl AgentAdapter for ClaudeCode {
         }
         match s("type").as_str() {
             "system" if s("subtype") == "init" => {
+                p.reports_plan = plan::reports(v);
+                out.extend(model_news(p, v.get("model")));
                 let failed = v.get("mcp_servers").and_then(Value::as_array).and_then(|servers| {
                     servers.iter().find(|server| {
                         server.get("name").and_then(Value::as_str) == Some(MCP_NAME)
@@ -617,6 +632,8 @@ impl AgentAdapter for ClaudeCode {
                     let kind = info.and_then(|i| i.get("rateLimitType")).and_then(Value::as_str).unwrap_or_default().to_string();
                     p.plan_limit = Some((kind, info.and_then(|i| i.get("resetsAt")).and_then(Value::as_u64)));
                 }
+                // Near a limit it also says how much is used.
+                out.extend(info.and_then(plan::from_event).map(|limit| AgentEvent::PlanUse { limits: vec![limit], complete: false, account: None }));
             }
             "assistant" => {
                 if let Some(code) = v.get("error").and_then(Value::as_str) {
@@ -633,6 +650,10 @@ impl AgentAdapter for ClaudeCode {
                         _ => None,
                     });
                     return vec![AgentEvent::Error { message, remediation, log: None }];
+                }
+                // A subagent may use another model: the one shown is the one the person talks to.
+                if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
+                    out.extend(model_news(p, v.pointer("/message/model")));
                 }
                 for b in v.pointer("/message/content").and_then(Value::as_array).cloned().unwrap_or_default() {
                     match b.get("type").and_then(Value::as_str).unwrap_or_default() {
@@ -776,6 +797,10 @@ impl AgentAdapter for ClaudeCode {
 
     fn sign_in_fix(&self) -> Option<String> {
         sign_in_hint_in("login", in_flatpak(), self.folder.as_deref())
+    }
+
+    fn plan_use(&self, program: &str, finished: &Arc<AtomicBool>) -> Option<Vec<plan::PlanLimit>> {
+        plan::ask(self, program, finished)
     }
 
     /// `--max-budget-usd`, which its `--help` lists for print mode (`-p`, as every run here is).

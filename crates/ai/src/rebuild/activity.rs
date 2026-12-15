@@ -199,8 +199,10 @@ impl Activity {
         if let RunEvent::Agent(AgentEvent::TextDelta { text }) = e {
             state.said.push_str(text);
             take_full_lines(&mut state.said, &mut new);
-        } else if !matches!(e, RunEvent::Agent(AgentEvent::Output { .. } | AgentEvent::Raw { .. })) {
-            // Anything else ends what it was saying.
+        } else if !matches!(e, RunEvent::Agent(AgentEvent::Output { .. } | AgentEvent::Raw { .. } | AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. }))
+        {
+            // Anything else ends what it was saying. News of the model and the plan comes in at any
+            // moment, and a secret cut in two there would not be recognised.
             let rest = std::mem::take(&mut state.said);
             let rest = rest.trim();
             if !rest.is_empty() {
@@ -224,7 +226,9 @@ impl Activity {
             RunEvent::Agent(a) => match a {
                 // The raw stream's own text (#547): not a line of the activity log.
                 AgentEvent::TextDelta { .. } | AgentEvent::Raw { .. } => {}
-                AgentEvent::Status { .. } | AgentEvent::Output { .. } => new.extend(agent_line(a)),
+                AgentEvent::Status { .. } | AgentEvent::Output { .. } | AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. } => {
+                    new.extend(agent_line(a));
+                }
                 AgentEvent::PlanUpdated { .. } => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "TodoWrite" => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "build_checklist" => {}
@@ -314,6 +318,10 @@ pub fn agent_line(e: &AgentEvent) -> Option<(LineKind, String)> {
     match e {
         AgentEvent::Status { text } => Some((LineKind::Note, text.clone())),
         AgentEvent::Output { text } => Some((LineKind::Output, text.clone())),
+        AgentEvent::ModelInUse { model } => Some((LineKind::Note, format!("Model: {}", crate::model_words(model)))),
+        AgentEvent::PlanUse { limits, .. } if !limits.is_empty() => {
+            Some((LineKind::Note, format!("Plan: {}", limits.iter().map(crate::PlanLimit::words).collect::<Vec<_>>().join(", "))))
+        }
         // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
         AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
             let usage = if *tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
@@ -570,6 +578,16 @@ mod tests {
         }));
         assert!(a.now().current.is_none());
         assert!(!a.lines_in(0..9).iter().any(|l| l.text.contains('$') || l.text.contains("9.0")), "no cost it can't attribute");
+    }
+
+    #[test]
+    fn news_of_the_plan_never_cuts_what_the_builder_is_saying() {
+        let a = Activity::new(Vec::new());
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "Looking ".into() }));
+        a.record(&RunEvent::Agent(AgentEvent::PlanUse { limits: Vec::new(), complete: false, account: None }));
+        a.record(&RunEvent::Agent(AgentEvent::ModelInUse { model: "claude-opus-5".into() }));
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "at it.\n".into() }));
+        assert!(a.lines_in(0..9).iter().any(|l| l.text == "Looking at it."), "{:?}", a.lines_in(0..9));
     }
 
     #[test]

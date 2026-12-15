@@ -124,9 +124,8 @@ impl CraftApp {
 }
 
 /// Under the prompt box: a menu with one row per kind of action and what it gets in this project.
-pub(crate) fn menu(app: &mut CraftApp, ui: &mut Ui, root: &Path) {
-    let Some(ws) = &app.workspace else { return };
-    let chosen = ws.manifest.approvals.clone();
+/// The "Approvals" link and its menu, showing `chosen`. Returns what was picked in it.
+pub(crate) fn menu(ui: &mut Ui, chosen: &std::collections::BTreeMap<ActionKind, Approval>) -> Option<(ActionKind, Option<Approval>)> {
     let t = Tokens::get(ui.ctx());
     let names: Vec<&str> = CHOICES.iter().map(|(n, _)| *n).collect();
     let button = widgets::link_sized(ui, "Approvals", theme::SMALL).on_hover_text(tr("What the builder may do without asking you, in this project."));
@@ -152,9 +151,7 @@ pub(crate) fn menu(app: &mut CraftApp, ui: &mut Ui, root: &Path) {
         let note = tr("Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.");
         ui.add(egui::Label::new(RichText::new(note).size(theme::SMALL).line_height(Some(theme::leading(theme::SMALL))).color(t.text_faint)).wrap());
     });
-    if let Some((kind, choice)) = picked {
-        app.set_approval(root, kind, choice);
-    }
+    picked
 }
 
 #[cfg(test)]

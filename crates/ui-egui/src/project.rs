@@ -257,6 +257,8 @@ impl CraftApp {
         // but not for a second start of a project already building, which is turned down.
         if !self.runs.is_running(&ws.root) && self.runs.position(&ws.root).is_none() {
             self.clear_last_run(&ws.root);
+            // Another builder may answer this time: its own first words say which model it is.
+            self.now_using.remove(&ws.root);
         }
         self.runs.start(&self.hub, ws, opts)
     }
@@ -663,6 +665,10 @@ impl CraftApp {
             if matches!(e, RunEvent::Ask(_)) {
                 self.asking.insert(root.clone());
                 self.attention = true;
+            }
+            if let RunEvent::Agent(said @ (AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. })) = e {
+                self.now_using.entry(root.clone()).or_default().observe(said);
+                self.observe_plan(said);
             }
             // A usage save beside the run doesn't belong to a feed item; a real run event means
             // the project has a run of its own, so a previous local start refusal is no longer
@@ -1630,6 +1636,8 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         outcome_button(app, ui, ws, theme::ControlSize::Medium, true);
     }
     ui.add_space(theme::space::LG);
+    let builder = app.resolve_builder(m.builder.as_deref());
+    app.plan_for(builder.as_deref()).show_limits(ui);
     if steps(app, ui, ws) {
         app.reset_usage(&ws.root);
     }
@@ -2658,7 +2666,13 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         // Looked up here so the check of shown strings (`cargo xtask i18n-coverage`) sees it;
         // the paperclip button looks it up again, which leaves a translated tooltip as it is.
         let attach_tip = tr("Attach pictures or videos (or drop them here; paste pictures)");
-        let out = prompt_box::show(
+        let ws = app.workspace.as_ref();
+        let reported = ws.and_then(|w| app.now_using.get(&w.root)).and_then(|u| u.model.clone());
+        let builder = app.resolve_builder(ws.and_then(|w| w.manifest.builder.as_deref()));
+        let applies = tr("Used from your next message. A build already running keeps the one it started with.");
+        let mut models = app.model_bar(builder.as_deref(), reported, applies);
+        let mut controls = Controls::of(app);
+        let out = prompt_box::show_with(
             ui,
             &mut app.state.project_input,
             &app.state.project_attachments,
@@ -2678,7 +2692,17 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 history: Some(&history),
                 font_size: theme::BODY,
             },
+            |ui| {
+                models.show(ui);
+                if let Some(controls) = controls.as_mut() {
+                    controls.show(ui);
+                }
+            },
         );
+        app.save_model_bar(models);
+        if let Some(controls) = controls {
+            controls.save(app);
+        }
         // Like the x on a note: the last one waiting comes back into the box to be edited.
         if out.recall
             && let Some(note) = last_waiting
@@ -2701,7 +2725,8 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         if out.stop {
             app.pause();
         }
-        if out.send {
+        // Held in the box while a model just picked is saved, so the message gets that one.
+        if out.send && !app.saving_ai(builder.as_deref()) {
             // /approvals changes a choice and sends nothing.
             match crate::approvals::command_in(&app.state.project_input) {
                 Some(Ok((kind, choice))) => {
@@ -2714,7 +2739,6 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 None => send_or_ask(app),
             }
         }
-        questions_switch(app, ui);
         out.text_height
     })
     .inner
@@ -2751,80 +2775,70 @@ fn cannot_answer(app: &CraftApp) -> Option<String> {
 /// Under the prompt box: what sending does (ask for a change, or just ask about the build), and
 /// whether the builder's questions come to the person or it decides by itself, for this project
 /// (`project_questions_set`; it applies from its next question).
-fn questions_switch(app: &mut CraftApp, ui: &mut Ui) {
-    let Some(ws) = &app.workspace else { return };
-    let now = app.settings.questions_in(Some(&ws.manifest));
-    let root = ws.root.clone();
-    let t = Tokens::get(ui.ctx());
-    ui.add_space(theme::space::XS);
-    let (sending, asking) = (["Change it", "Just ask"], ["Ask me", "Decide yourself"]);
-    let title = widgets::label_galley(ui, &tr(QUESTIONS_TITLE), theme::SMALL, t.text_dim).size().x;
-    // The approvals menu's link, the space after it and one more item gap.
-    let approvals = widgets::label_galley(ui, &tr("Approvals"), theme::BODY, t.text).size().x + theme::space::SM;
-    // Room for the gaps and for enough of the hint to read: squeezed to nothing it sat on the title.
-    let gaps = ui.spacing().item_spacing.x * 4.0 + theme::space::XXL;
-    let title = title + approvals;
-    // Side by side when both switches fit, else one under the other (a longer language, a narrow window).
-    let fits =
-        widgets::segmented_width(ui, &sending, theme::ControlSize::Small) + widgets::segmented_width(ui, &asking, theme::ControlSize::Small) + title + gaps
-            <= ui.available_width();
-    // Shown whole, never cut short ("or start with /b…" names no command): beside the switches
-    // when it fits, else on a line of its own under them.
-    let hint = RichText::new(tr("or start with /btw to just ask")).color(t.text_faint).size(theme::SMALL);
-    let hint_width = widgets::label_galley(ui, hint.text(), theme::SMALL, t.text_faint).size().x + ui.spacing().item_spacing.x;
-    let mut hint_shown = false;
-    let mut beside = |ui: &mut Ui| {
-        if hint_width <= ui.available_width() {
-            ui.label(hint.clone());
-            hint_shown = true;
-        }
-    };
-    let right = egui::Layout::right_to_left(egui::Align::Center);
-    ui.horizontal(|ui| {
-        // The approvals menu starts the row, at the end away from Send: under Send, a click a
-        // little low opened it instead of sending (#2435).
-        crate::approvals::menu(app, ui, &root);
-        ui.add_space(theme::space::SM);
-        // What sending does: ask for a change, or just ask about the build.
-        if let Some(i) = widgets::segmented(ui, &sending, usize::from(app.state.just_ask), theme::ControlSize::Small) {
-            app.state.just_ask = i == 1;
-        }
-        if fits {
-            ui.with_layout(right, |ui| {
-                questions_controls(app, ui, now, &root, &t);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| beside(ui));
-            });
-        } else {
-            beside(ui);
-        }
-    });
-    if !fits {
-        ui.add_space(theme::space::XS);
-        ui.horizontal(|ui| ui.with_layout(right, |ui| questions_controls(app, ui, now, &root, &t)));
-    }
-    if !hint_shown {
-        ui.add(egui::Label::new(hint).wrap());
-    }
+struct Controls {
+    root: PathBuf,
+    approvals: std::collections::BTreeMap<craft_anything_engine::workspace::ActionKind, craft_anything_engine::workspace::Approval>,
+    questions: craft_anything_engine::workspace::Questions,
+    just_ask: bool,
+    approval_picked: Option<(craft_anything_engine::workspace::ActionKind, Option<craft_anything_engine::workspace::Approval>)>,
+    questions_picked: Option<craft_anything_engine::workspace::Questions>,
 }
 
-const QUESTIONS_TITLE: &str = "Builder's questions:";
+impl Controls {
+    fn of(app: &CraftApp) -> Option<Controls> {
+        let ws = app.workspace.as_ref()?;
+        Some(Controls {
+            root: ws.root.clone(),
+            approvals: ws.manifest.approvals.clone(),
+            questions: app.settings.questions_in(Some(&ws.manifest)),
+            just_ask: app.state.just_ask,
+            approval_picked: None,
+            questions_picked: None,
+        })
+    }
 
-fn questions_controls(app: &mut CraftApp, ui: &mut Ui, now: craft_anything_engine::workspace::Questions, root: &Path, t: &Tokens) {
-    use craft_anything_engine::workspace::Questions;
-    {
-        let sel = usize::from(now == Questions::Decide);
-        if let Some(i) = widgets::segmented(ui, &["Ask me", "Decide yourself"], sel, theme::ControlSize::Small) {
-            let mode = if i == 0 { Questions::Ask } else { Questions::Decide };
-            app.set_questions(root, mode);
+    /// In the prompt box's bottom row, after the model: Approvals, what sending does, and whether
+    /// the builder asks. Each wraps to the next line whole when the box is narrow.
+    fn show(&mut self, ui: &mut Ui) {
+        use craft_anything_engine::workspace::Questions;
+        let t = Tokens::get(ui.ctx());
+        // Approvals stays away from Send: under Send, a click a little low opened it (#2435).
+        self.approval_picked = crate::approvals::menu(ui, &self.approvals);
+        // What sending does: ask for a change, or just ask about the build.
+        let sending = ["Change it", "Just ask"];
+        if let Some(i) = widgets::segmented(ui, &sending, usize::from(self.just_ask), theme::ControlSize::Small) {
+            self.just_ask = i == 1;
         }
-        let tip = if now == Questions::Ask {
+        let tip = if self.questions == Questions::Ask {
             tr("The builder's questions come to you as cards, and it waits for your answer.")
         } else {
             tr("The builder answers its own questions and says what it chose (\"I decided: …\"), so you can change it.")
         };
+        // The words and their switch stay together on a line.
+        let asking = ["Ask me", "Decide yourself"];
+        let title = widgets::label_galley(ui, &tr(QUESTIONS_TITLE), theme::SMALL, t.text_dim).size().x;
+        if title + ui.spacing().item_spacing.x + widgets::segmented_width(ui, &asking, theme::ControlSize::Small) > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
         ui.label(RichText::new(tr(QUESTIONS_TITLE)).color(t.text_dim).size(theme::SMALL)).on_hover_text(tip);
+        let sel = usize::from(self.questions == Questions::Decide);
+        if let Some(i) = widgets::segmented(ui, &asking, sel, theme::ControlSize::Small) {
+            self.questions_picked = Some(if i == 0 { Questions::Ask } else { Questions::Decide });
+        }
+    }
+
+    fn save(self, app: &mut CraftApp) {
+        app.state.just_ask = self.just_ask;
+        if let Some((kind, choice)) = self.approval_picked {
+            app.set_approval(&self.root, kind, choice);
+        }
+        if let Some(mode) = self.questions_picked {
+            app.set_questions(&self.root, mode);
+        }
     }
 }
+
+const QUESTIONS_TITLE: &str = "Builder's questions:";
 
 /// A picture being pasted into a project's prompt box: its job, and whether Send was pressed
 /// meanwhile (the message then goes once the picture is in, with it).

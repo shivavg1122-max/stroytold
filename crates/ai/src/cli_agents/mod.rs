@@ -13,6 +13,7 @@ pub mod adapters;
 pub mod claude_cost;
 pub mod grants;
 pub mod models;
+pub mod plan;
 mod shared;
 pub mod unfinished;
 
@@ -833,6 +834,10 @@ pub struct StreamParser {
     /// Claude Code said the plan's limit refused this turn: which limit (`five_hour`,
     /// `seven_day`…) and when it resets, in Unix seconds.
     pub plan_limit: Option<(String, Option<u64>)>,
+    /// The model the stream last named, to say it again only when it changes.
+    pub model: Option<String>,
+    /// This agent can be asked how much of its plan is used ([`AgentAdapter::plan_use`]).
+    pub reports_plan: bool,
     /// This run's stream carried a token count (`input_tokens`/`output_tokens` were read from it,
     /// zero or not). An agent that never reports one leaves it false, so its zeros mean "unknown".
     pub usage_reported: bool,
@@ -890,6 +895,8 @@ impl StreamParser {
             session_missing: false,
             failure: None,
             plan_limit: None,
+            model: None,
+            reports_plan: false,
             usage_reported: false,
             did_work: false,
             said_error: false,
@@ -1505,6 +1512,12 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     let failed_tools = Arc::new(AtomicBool::new(false));
     let (failed_tools2, failed_tools3) = (failed_tools.clone(), failed_tools.clone());
     let stop2 = stop.clone();
+    // How much of the plan is used, asked while the turn works. Not over SSH, where it would be
+    // one more connection each time, nor for a question, whose answer is all that's shown.
+    let plan_watch = plan::Watch::default();
+    // Whose plan this run's news is about: the one it was set up with. Another computer's isn't kept.
+    let account = remote.is_none().then(|| plan::PlanAccount::of(&spec.options));
+    let watch_plan = account.clone().filter(|_| !spec.question).map(|a| plan_watch.starter(adapter.clone(), program.clone(), a, tx.clone()));
     // Set once the stream's own terminal event is parsed, so the process is stopped `RESULT_GRACE`
     // after rather than whenever it happens to exit (its own shutdown hooks aren't ours to wait on).
     let result_seen: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
@@ -1544,6 +1557,11 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                     failed_tools3.store(true, Ordering::SeqCst);
                 }
             }
+            if p.reports_plan
+                && let Some(start) = &watch_plan
+            {
+                start();
+            }
             if p.saw_result {
                 if p.result_line.is_none() {
                     p.result_line = Some(l.to_string());
@@ -1553,7 +1571,10 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                     *seen = Some(std::time::Instant::now());
                 }
             }
-            for e in events {
+            for mut e in events {
+                if let Some(account) = &account {
+                    account.stamp(&mut e);
+                }
                 let _ = tx2.send(e);
             }
         })
@@ -1581,6 +1602,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         proc = proc.stdin_bytes(adapter.stdin_text(&preamble, text));
     }
     let result = proc.run();
+    drop(plan_watch);
     let p = parser.lock().unwrap_or_else(PoisonError::into_inner);
     if p.session_missing {
         // The id it reported is the one it couldn't find: the next message starts a new session.

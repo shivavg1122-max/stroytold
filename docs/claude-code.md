@@ -42,6 +42,13 @@ integration does, why it is shaped this way, and what remains to confirm.
   AskUserQuestion`); the agent uses our `core_person_ask` tool, which shows a card with buttons.
 - Before a build starts, `claude auth status` is checked. If Claude Code isn't signed in, the run
   stops with: "Sign in to Claude Code: open a terminal and run `claude auth login`".
+- In the prompt box the model and effort are chosen (the same saved choice as Settings → AI);
+  with no model chosen, it names the one the stream's `init` line and replies report. The panel on the right shows how much of the person's plan is used. The percentages come
+  from the structured copy of `/usage` (`claude -p /usage`, Claude Code 2.1.273 or later), asked
+  when the desktop app opens, when a turn starts and every 2 minutes while it works; Claude Code
+  answers it without a message to a model. Near a limit, `rate_limit_event` updates them too.
+  They're left out, never guessed, with an API key, an older version or over SSH. The report's type
+  is marked experimental, so its shape may change.
 
 ## Chats and questions in Clean room
 

@@ -224,6 +224,11 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
             match &ev {
                 AgentEvent::TextDelta { text } if !jsonl => write_raw(text),
                 AgentEvent::Status { text } if !jsonl => eprintln!("· {text}"),
+                AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. } if !jsonl => {
+                    if let Some((_, text)) = craft_anything_ai::rebuild::activity::agent_line(&ev) {
+                        eprintln!("· {text}");
+                    }
+                }
                 AgentEvent::ToolStarted { tool, .. } if !jsonl => eprintln!("→ {tool}"),
                 AgentEvent::ToolFinished { tool, ok, summary, evidence_id, .. } if !jsonl => {
                     let ev = evidence_id.as_deref().map(|e| format!(" [{e}]")).unwrap_or_default();

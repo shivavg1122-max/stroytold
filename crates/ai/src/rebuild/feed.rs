@@ -51,6 +51,8 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
         RunEvent::Agent(AgentEvent::Output { .. }) => {}
         // For the raw stream only (#547).
         RunEvent::Agent(AgentEvent::Raw { .. }) => {}
+        // Shown by the prompt box; they come while the builder talks and don't end its message.
+        RunEvent::Agent(AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. }) => {}
         // Usage ordering beside the conversation; not a feed row.
         RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. } => {}
         RunEvent::Agent(AgentEvent::Error { message, remediation, log }) => {

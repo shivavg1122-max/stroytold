@@ -205,6 +205,19 @@ Billed to API keys so far: {amount}
 If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.
 {builder} runs on another computer over SSH, where Craft Anything doesn't check whether it uses an API key, so this limit doesn't hold its builds.
 Saving the last change…
+The model that is answering: {id}
+How much of your plan is used, everywhere you use it, as Claude Code last reported it.
+5-hour limit
+Weekly limit
+Weekly limit ({name})
+{limit}: {n}% used
+{limit}: {n}% used, resets in {time}
+Used from your next message. A build already running keeps the one it started with.
+Used from your next new chat.
+{n} days
+Plan limits
+Effort
+resets in {time}
 {builder} isn't billed to an API key, so its builds don't count against this limit.
 {builder} runs on a server of your own, so its builds aren't billed and don't count against this limit.
 A build {builder} is already running keeps the limit it started with; a change here applies from the next build.

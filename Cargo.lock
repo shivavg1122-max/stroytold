@@ -1373,6 +1373,7 @@ name = "craft-anything-ai"
 version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "craft-anything-engine",
  "craft-anything-engines",
  "craft-anything-evidence",

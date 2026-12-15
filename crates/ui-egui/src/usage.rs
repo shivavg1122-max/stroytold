@@ -6,9 +6,136 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use craft_anything_ai::{AgentEvent, PlanLimit, model_words};
 use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+use egui::{RichText, Ui};
 
 use crate::i18n::{tr, trf};
+use crate::theme::{self, Tokens};
+use crate::widgets;
+
+/// The model answering now and how much of the person's plan is used, as the agent last said:
+/// the model under a prompt box, the limits beside it. Empty until it says something, and for an agent that never does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NowUsing {
+    /// The model's own id.
+    pub model: Option<String>,
+    pub limits: Vec<PlanLimit>,
+    /// A report of every limit has come in, not only news of one.
+    pub complete: bool,
+}
+
+impl NowUsing {
+    pub fn observe(&mut self, e: &AgentEvent) {
+        match e {
+            AgentEvent::ModelInUse { model } => self.model = Some(model.clone()),
+            AgentEvent::PlanUse { limits, complete, .. } => {
+                craft_anything_ai::cli_agents::plan::merge(&mut self.limits, limits, *complete);
+                self.complete |= *complete;
+            }
+            _ => {}
+        }
+    }
+
+    /// Take in the report asked for when the app opened. What an agent has said since is newer: a
+    /// full report stands, and news of single limits goes on top of this one, unless its limit has
+    /// started again since.
+    pub fn observe_start(&mut self, limits: Vec<PlanLimit>) {
+        if !self.complete {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let over = |l: &PlanLimit| l.resets_at.is_some_and(|at| at <= now);
+            let mut newer = std::mem::replace(&mut self.limits, limits);
+            newer.retain(|n| !over(n) || !self.limits.iter().any(|l| l.kind == n.kind && l.scope == n.scope && !over(l)));
+            craft_anything_ai::cli_agents::plan::merge(&mut self.limits, &newer, false);
+            self.complete = true;
+        }
+    }
+
+    /// The model's name, in a prompt box.
+    pub fn show(&self, ui: &mut Ui) {
+        let Some(id) = &self.model else { return };
+        let t = Tokens::get(ui.ctx());
+        ui.label(RichText::new(model_words(id)).font(theme::semibold(theme::SMALL)).color(t.text))
+            .on_hover_text(trf("The model that is answering: {id}", &[("id", id)]));
+    }
+
+    /// The plan's limits as a card for a side panel, a ring for each; nothing when none are known.
+    pub fn show_limits(&self, ui: &mut Ui) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        // Once a limit has started again, what was used of it before says nothing.
+        let limits: Vec<&PlanLimit> = self.limits.iter().filter(|l| l.resets_at.is_none_or(|at| at > now)).collect();
+        if limits.is_empty() {
+            return;
+        }
+        let t = Tokens::get(ui.ctx());
+        widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            widgets::caption(ui, "Plan limits");
+            for limit in &limits {
+                ui.add_space(theme::space::SM);
+                limit_shown(ui, limit, now, &t);
+            }
+        });
+        ui.add_space(theme::space::LG);
+        if limits.iter().any(|l| l.resets_at.is_some()) {
+            // The time left is shown to the minute.
+            ui.ctx().request_repaint_after(Duration::from_secs(30));
+        }
+    }
+}
+
+/// One limit: a ring that fills as it is used, its name and share, and when it starts again.
+fn limit_shown(ui: &mut Ui, limit: &PlanLimit, now: u64, t: &Tokens) {
+    let percent = limit.percent();
+    // The number beside it carries the meaning, so the colour is only a hint.
+    let fill = match percent {
+        95.. => t.danger,
+        80.. => t.warning,
+        _ => t.accent,
+    };
+    let row = ui.horizontal(|ui| {
+        let ring = ui.add(widgets::Spinner::new().size(theme::ControlSize::Large.height()).color(fill).fraction(percent as f32 / 100.0));
+        widgets::named(ring, &limit_words(limit, now));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = theme::space::XXS;
+            widgets::stat_row(ui, &limit_name(limit), &format!("{percent}%"));
+            if let Some(at) = limit.resets_at {
+                let left = trf("resets in {time}", &[("time", &time_left(at.saturating_sub(now)))]);
+                ui.label(RichText::new(left).size(theme::CAPTION).color(t.text_dim));
+            }
+        });
+    });
+    row.response.on_hover_text(tr("How much of your plan is used, everywhere you use it, as Claude Code last reported it."));
+}
+
+fn limit_name(limit: &PlanLimit) -> String {
+    match (limit.kind.as_str(), &limit.scope) {
+        ("session", None) => tr("5-hour limit"),
+        (k, None) if k.starts_with("weekly") => tr("Weekly limit"),
+        (k, Some(name)) if k.starts_with("weekly") => trf("Weekly limit ({name})", &[("name", name)]),
+        // A kind we don't know yet is shown as the service names it.
+        (other, scope) => [Some(other.replace('_', " ")), scope.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+    }
+}
+
+fn limit_words(limit: &PlanLimit, now: u64) -> String {
+    let name = limit_name(limit);
+    let n = limit.percent().to_string();
+    match limit.resets_at {
+        Some(at) => trf("{limit}: {n}% used, resets in {time}", &[("limit", &name), ("n", &n), ("time", &time_left(at.saturating_sub(now)))]),
+        None => trf("{limit}: {n}% used", &[("limit", &name), ("n", &n)]),
+    }
+}
+
+/// "3 days", "2h 10m" or "12m": what's left, to the minute.
+fn time_left(seconds: u64) -> String {
+    let minutes = seconds.div_ceil(60).max(1);
+    match minutes / 60 {
+        0 => format!("{minutes}m"),
+        hours if hours >= 48 => trf("{n} days", &[("n", &(hours / 24).to_string())]),
+        hours => format!("{hours}h {:02}m", minutes % 60),
+    }
+}
 
 /// A project's usage as the app shows it: what its runs saved, plus the time since the run going
 /// now last saved (it saves at each agent turn and when it ends).
@@ -280,6 +407,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn news_of_one_limit_keeps_the_others_from_the_start_report() {
+        let limit = |kind: &str, used_percent| craft_anything_ai::PlanLimit { kind: kind.into(), scope: None, used_percent, resets_at: None };
+        let mut plan = NowUsing::default();
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 50.0)], complete: false, account: None });
+        plan.observe_start(vec![limit("session", 40.0), limit("weekly_all", 20.0)]);
+        assert_eq!(plan.limits, [limit("session", 50.0), limit("weekly_all", 20.0)]);
+        // A full report that came first is newer as a whole.
+        let mut plan = NowUsing::default();
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 60.0)], complete: true, account: None });
+        plan.observe_start(vec![limit("weekly_all", 20.0)]);
+        assert_eq!(plan.limits, [limit("session", 60.0)]);
+    }
+
+    #[test]
+    fn news_from_before_a_reset_does_not_replace_the_limit_that_started_since() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let limit = |used_percent, resets_at| PlanLimit { kind: "session".into(), scope: None, used_percent, resets_at: Some(resets_at) };
+        let mut plan = NowUsing::default();
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit(99.0, now - 60)], complete: false, account: None });
+        plan.observe_start(vec![limit(3.0, now + 3600)]);
+        assert_eq!(plan.limits, [limit(3.0, now + 3600)]);
+    }
+
+    #[test]
+    fn an_ai_shows_only_its_own_accounts_limits() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let claude = |name: &str| craft_anything_ai::BackendConfig {
+            name: name.into(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![claude("Mine"), claude("Work")];
+        let work = craft_anything_ai::BackendOptions { config_dir: Some("~/work".into()), ..Default::default() };
+        app.backend_options.insert("Work".into(), work);
+        let limit = craft_anything_ai::PlanLimit { kind: "session".into(), scope: None, used_percent: 42.0, resets_at: None };
+        app.plans.entry(Default::default()).or_default().limits = vec![limit];
+        assert!(!app.plan_for(Some("Mine")).limits.is_empty());
+        assert!(app.plan_for(Some("Work")).limits.is_empty(), "another account's figures");
+    }
+
+    #[test]
     fn a_projects_clock_adds_the_running_time_to_what_was_saved() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = ProjectClock::load(dir.path());
@@ -289,6 +460,30 @@ mod tests {
         assert!(c.working() && c.elapsed() >= Duration::from_secs(725));
         c.saved_again(dir.path(), false);
         assert_eq!(c.elapsed(), Duration::from_secs(725));
+    }
+
+    /// The model and each limit are named, also to a screen reader, and
+    /// leaves out a limit that has started again since it was reported.
+    #[test]
+    fn the_model_and_the_plans_limits_are_shown_until_they_reset() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let limit = |kind: &str, used_percent, resets_at| PlanLimit { kind: kind.into(), scope: None, used_percent, resets_at };
+        let mut using = NowUsing::default();
+        using.observe(&AgentEvent::ModelInUse { model: "claude-opus-5-5".into() });
+        using.observe(&AgentEvent::PlanUse {
+            limits: vec![limit("session", 42.0, Some(now + 7_200)), limit("weekly_all", 12.0, Some(now - 1))],
+            complete: true,
+            account: None,
+        });
+        let h = Harness::builder().build_ui(move |ui| {
+            theme::install_fonts(ui.ctx());
+            using.show(ui);
+            using.show_limits(ui);
+        });
+        h.get_by_label("Claude Opus 5.5");
+        h.get_by_label_contains("5-hour limit: 42% used, resets in");
+        assert!(h.query_by_label_contains("Weekly limit").is_none());
     }
 
     /// An unreadable usage.json shows as unknown, never as $0 or 0 tokens.

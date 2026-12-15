@@ -88,6 +88,68 @@ pub fn agent_model_picker(ui: &mut Ui, picker: &mut AgentModelPicker) -> bool {
     ui.add_enabled_ui(!missing && !unsupported, |ui| widgets::link(ui, "Apply").clicked()).inner
 }
 
+/// Claude Code's model and effort, chosen in a prompt box. Another AI only names the model it
+/// last said it uses.
+pub(crate) struct ModelBar {
+    claude: Option<BackendConfig>,
+    picked: String,
+    effort: Option<craft_anything_ai::Effort>,
+    reported: Option<String>,
+    applies: String,
+    /// The last choice is still being saved: no other until it's in, so they can't swap places.
+    saving: bool,
+    model_chosen: Option<&'static str>,
+    effort_chosen: Option<craft_anything_ai::Effort>,
+}
+
+impl ModelBar {
+    pub(crate) fn show(&mut self, ui: &mut Ui) {
+        let Some(b) = &self.claude else {
+            crate::usage::NowUsing { model: self.reported.clone(), ..Default::default() }.show(ui);
+            return;
+        };
+        let own = craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT;
+        // With nothing chosen, the model it last said is the one its own settings name.
+        let shown = |m: &str| match &self.reported {
+            Some(said) if m == own && self.picked == own => craft_anything_ai::model_words(said),
+            _ if m == own => tr("Default (its own settings)"),
+            _ => craft_anything_ai::model_words(m),
+        };
+        // A drop-down doesn't move itself to the next line.
+        if ui.available_size_before_wrap().x < 240.0 {
+            ui.end_row();
+        }
+        let response = ui
+            .add_enabled_ui(!self.saving, |ui| {
+                widgets::dropdown(("composer-model", &b.name)).selected_text(shown(&self.picked)).show_ui(ui, |ui| {
+                    for m in std::iter::once(own).chain(craft_anything_ai::anthropic::MODELS.iter().copied()) {
+                        if widgets::menu_item(ui, m == self.picked, shown(m)).clicked() && m != self.picked {
+                            self.model_chosen = Some(m);
+                        }
+                    }
+                })
+            })
+            .inner;
+        widgets::named(response.response, "Model").on_hover_text(&self.applies);
+        let level = self.effort.map_or_else(String::new, |e| e.title().to_string());
+        if ui.available_size_before_wrap().x < 120.0 {
+            ui.end_row();
+        }
+        let response = ui
+            .add_enabled_ui(!self.saving, |ui| {
+                widgets::dropdown(("composer-effort", &b.name)).selected_text(level).show_ui(ui, |ui| {
+                    for &e in craft_anything_ai::effort_levels(b) {
+                        if widgets::menu_item(ui, self.effort == Some(e), e.title()).clicked() && self.effort != Some(e) {
+                            self.effort_chosen = Some(e);
+                        }
+                    }
+                })
+            })
+            .inner;
+        widgets::named(response.response, "Effort").on_hover_text(&self.applies);
+    }
+}
+
 /// One AI that could build.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
@@ -96,6 +158,11 @@ pub struct Choice {
     pub detail: String,
     /// Found on this computer and not set up yet: it's set up when a build starts with it.
     pub found: bool,
+}
+
+/// By adapter, not id: Claude Code is also saved as `claude`.
+pub(crate) fn is_claude_code(b: &BackendConfig) -> bool {
+    b.kind == BackendKind::AgentCli && craft_anything_ai::cli_agents::adapter_for(&b.model).ids().contains(&"claude-code")
 }
 
 fn detail(b: &BackendConfig) -> String {
@@ -304,10 +371,41 @@ impl CraftApp {
     /// How hard an AI thinks from now on (`None`: its usual level).
     pub fn set_effort(&mut self, name: &str, effort: Option<craft_anything_ai::Effort>) {
         let (hub, name) = (self.hub.clone(), name.to_string());
-        self.jobs.spawn(tr("Change how hard an AI thinks"), false, move |_| {
+        let backend = name.clone();
+        let job = self.jobs.spawn(tr("Change how hard an AI thinks"), false, move |_| {
             hub.set_effort(&name, effort).map_err(|e| e.message)?;
             Ok(crate::backends(&hub))
         });
+        self.effort_saves.insert(job, backend);
+    }
+
+    /// The model controls for a prompt box answered by the AI called `ai`. `reported` is the model
+    /// it last said it uses; `applies` says when a change takes hold.
+    pub(crate) fn model_bar(&self, ai: Option<&str>, reported: Option<String>, applies: String) -> ModelBar {
+        let claude = self.backends.iter().find(|b| Some(b.name.as_str()) == ai && is_claude_code(b)).cloned();
+        let options = claude.as_ref().and_then(|b| self.backend_options.get(&b.name));
+        let picked = options.and_then(|o| o.cli_model.clone()).unwrap_or_else(|| craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT.to_string());
+        let effort = claude.as_ref().and_then(|b| craft_anything_ai::effort_in_use(b, options));
+        let saving = self.saving_ai(ai);
+        ModelBar { claude, picked, effort, reported, applies, saving, model_chosen: None, effort_chosen: None }
+    }
+
+    /// A model or effort picked for the AI called `ai` isn't saved yet: a message sent now could
+    /// still be answered with the old one.
+    pub(crate) fn saving_ai(&self, ai: Option<&str>) -> bool {
+        ai.is_some_and(|name| self.model_save_jobs.contains_key(name) || self.effort_saves.values().any(|n| n == name))
+    }
+
+    /// Save what was picked in a [`ModelBar`], as Settings → AI saves it.
+    pub(crate) fn save_model_bar(&mut self, bar: ModelBar) {
+        let Some(b) = bar.claude else { return };
+        // What running chats and builds said about their model stays: a change reaches them later.
+        if let Some(m) = bar.model_chosen {
+            self.set_model(&b.name, m);
+        }
+        if let Some(e) = bar.effort_chosen {
+            self.set_effort(&b.name, Some(e));
+        }
     }
 
     /// Space an API backend's requests out at the configured rate.

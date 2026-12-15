@@ -146,6 +146,16 @@ pub struct PromptOut {
 }
 
 pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBox) -> PromptOut {
+    framed(ui, text, attachments, b, None::<fn(&mut Ui)>)
+}
+
+/// [`show`], with `footer`'s controls in the bottom row, after the paperclip; they take as many
+/// lines as they need, and Send stays at the end of the first.
+pub fn show_with(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBox, footer: impl FnOnce(&mut Ui)) -> PromptOut {
+    framed(ui, text, attachments, b, Some(footer))
+}
+
+fn framed(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBox, footer: Option<impl FnOnce(&mut Ui)>) -> PromptOut {
     let t = Tokens::get(ui.ctx());
     let mut out = PromptOut::default();
     let id = ui.make_persistent_id(("prompt-box", b.name));
@@ -286,29 +296,55 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                 ui.label(RichText::new(format!("{} {}", tr("Commands:"), crate::slash::names())).size(theme::CAPTION).color(t.text_faint));
             }
             ui.add_space(theme::space::XS);
-            ui.horizontal(|ui| {
+            let attach = |ui: &mut Ui, out: &mut PromptOut| {
                 if let Some(tip) = b.attach
                     && icons::button(ui, "paperclip", theme::ControlSize::Medium, false, tip).clicked()
                 {
                     out.attach = true;
                 }
-                ui.label(RichText::new(tr("Enter to send · Shift+Enter for a new line")).size(theme::CAPTION).color(t.text_faint));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if b.send {
-                        let ready = !text.trim().is_empty();
-                        if send_button(ui, ready).clicked() && ready {
-                            out.send = true;
-                        }
+            };
+            let keys = || RichText::new(tr("Enter to send · Shift+Enter for a new line")).size(theme::CAPTION).color(t.text_faint);
+            let buttons = |ui: &mut Ui, out: &mut PromptOut, text: &str| {
+                if b.send {
+                    let ready = !text.trim().is_empty();
+                    if send_button(ui, ready).clicked() && ready {
+                        out.send = true;
                     }
-                    // Named, not a bare icon: the hint says "press Pause", so the button says Pause.
-                    if let Some(name) = b.stop_button {
-                        let label = if b.stopping { "Pausing…" } else { name };
-                        if widgets::secondary(ui, Some("circle-stop"), label).clicked() && !b.stopping {
-                            out.stop = true;
-                        }
+                }
+                // Named, not a bare icon: the hint says "press Pause", so the button says Pause.
+                if let Some(name) = b.stop_button {
+                    let label = if b.stopping { "Pausing…" } else { name };
+                    if widgets::secondary(ui, Some("circle-stop"), label).clicked() && !b.stopping {
+                        out.stop = true;
                     }
-                });
-            });
+                }
+            };
+            match footer {
+                None => {
+                    ui.horizontal(|ui| {
+                        attach(ui, &mut out);
+                        ui.label(keys());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui, &mut out, text));
+                    });
+                }
+                Some(footer) => {
+                    let row = egui::vec2(ui.available_width(), widgets::control_height());
+                    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        buttons(ui, &mut out, text);
+                        // Room between Send and the controls, so a click a little off Send does nothing (#2435).
+                        ui.add_space(theme::space::XXL * 2.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                            attach(ui, &mut out);
+                            footer(ui);
+                            // The reminder of the keys shows where the last line has room for it.
+                            let words = tr("Enter to send · Shift+Enter for a new line");
+                            if widgets::label_galley(ui, &words, theme::CAPTION, t.text_faint).size().x <= ui.available_size_before_wrap().x {
+                                ui.label(keys());
+                            }
+                        });
+                    });
+                }
+            }
         })
     });
     out
