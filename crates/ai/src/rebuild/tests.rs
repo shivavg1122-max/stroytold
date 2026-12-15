@@ -3327,13 +3327,13 @@ mod picking_up_a_build {
     fn a_session_is_kept_with_the_mode_it_ran_in() {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "x", "A thing", TargetRef::None).unwrap();
-        Worker::remember_session(&mut ws, Some("s1".into()), false).unwrap();
+        Worker::remember_session(&mut ws, Some("s1".into()), None, false).unwrap();
         let m = Workspace::open(&ws.root).unwrap().manifest;
         assert_eq!((m.agent_session.as_deref(), m.agent_session_deep), (Some("s1"), Some(false)));
-        Worker::remember_session(&mut ws, Some("s2".into()), true).unwrap();
+        Worker::remember_session(&mut ws, Some("s2".into()), None, true).unwrap();
         let m = Workspace::open(&ws.root).unwrap().manifest;
         assert_eq!((m.agent_session.as_deref(), m.agent_session_deep), (Some("s2"), Some(true)));
-        Worker::remember_session(&mut ws, None, true).unwrap();
+        Worker::remember_session(&mut ws, None, None, true).unwrap();
         let m = Workspace::open(&ws.root).unwrap().manifest;
         assert_eq!((m.agent_session, m.agent_session_deep), (None, None), "a lost session leaves no mode behind");
     }
@@ -6149,4 +6149,91 @@ fn build_detach_and_api_chat_keep_build_investigations_isolated() {
         "chat targeting project B keeps B's investigation attached"
     );
     assert!(journal_text(&ws_b.investigation_dir()).contains("Keep in project B"), "project B chat writes into B's journal");
+}
+
+/// #2280: a builder on ACP (a stand-in that answers like OpenCode's `acp`) in a project started
+/// in a folder the person picked. Its session is kept in craft.json with the folder it was opened
+/// in, the next run loads that same session there, and an agent that can't load sessions is
+/// recorded as one, so the project page can say so.
+#[cfg(unix)]
+#[test]
+fn an_acp_builders_session_is_kept_with_where_it_lives_and_loaded_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create_at(&d.path().join("RustBrains"), "RustBrains", "A notes app", TargetRef::None, None).unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let program = bin.path().join("opencode");
+    // Each request it reads is written to `sent`; `$1` is what it says about `loadSession`.
+    let script = r#"#!/bin/sh
+d=$(dirname "$0")
+IFS= read -r init; printf '%s\n' "$init" >> "$d/sent"
+printf '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":%s}}}\n' "$1"
+IFS= read -r open; printf '%s\n' "$open" >> "$d/sent"
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_opencode_1"}}'
+IFS= read -r prompt; printf '%s\n' "$prompt" >> "$d/sent"
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_opencode_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+cat >/dev/null
+"#;
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let worker = |ws: &Workspace| {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        Worker {
+            wake: Default::default(),
+            engine: engine.clone(),
+            tx,
+            stop: CancelToken::default(),
+            preview: Arc::default(),
+            seen: HashSet::new(),
+            inbox: Inbox::new(ws.inbox_dir()),
+            editor: None,
+            notes: Arc::default(),
+            feed: Arc::new(Mutex::new(feed::FeedLog::open(ws))),
+            keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
+            kept_checks: Mutex::default(),
+            long_step: Default::default(),
+            assets: false,
+            usage: None,
+            self_check: None,
+            reset_progress_after_notes: false,
+            taken_in_turn: Vec::new(),
+        }
+    };
+    let builder = |can_load: &str, resume: Option<String>, ws: &Workspace| {
+        let mcp = crate::cli_agents::McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let approver: crate::cli_agents::acp::Approver = Arc::new(|_: &str, _: &serde_json::Value| true);
+        crate::cli_agents::AcpConversation::new("OpenCode", "opencode", program.display().to_string(), vec![can_load.into()], ws.root.clone(), mcp, resume)
+            .with_approver(approver)
+    };
+    let sent = || -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(bin.path().join("sent")).unwrap_or_default();
+        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+
+    let mut first = builder("true", None, &ws);
+    assert_eq!(worker(&ws).turn(&mut ws, &mut first, "Build it.", true, None).unwrap().trim(), "Done.");
+    drop(first);
+    assert_eq!(sent()[1]["method"], "session/new");
+    assert_eq!(sent()[1]["params"]["cwd"], ws.root.display().to_string(), "the session is opened in the project's own folder");
+    let saved = Workspace::open(&ws.root).unwrap().manifest;
+    assert_eq!(saved.agent_session.as_deref(), Some("ses_opencode_1"));
+    assert_eq!((saved.agent_session_dir, saved.agent_session_resumes), (Some(ws.root.clone()), Some(true)), "craft.json says where it lives");
+
+    std::fs::remove_file(bin.path().join("sent")).unwrap();
+    let mut again = builder("true", saved.agent_session.clone(), &ws);
+    worker(&ws).turn(&mut ws, &mut again, "Make it blue.", true, None).unwrap();
+    drop(again);
+    assert_eq!(sent()[1]["method"], "session/load", "the next run continues the same session");
+    assert_eq!(sent()[1]["params"]["sessionId"], "ses_opencode_1");
+    assert_eq!(sent()[1]["params"]["cwd"], ws.root.display().to_string(), "in the same folder");
+
+    // An agent that can't load sessions: its session is kept, marked as one that can't continue.
+    let mut ws = Workspace::create_at(&d.path().join("Other"), "Other", "A notes app", TargetRef::None, None).unwrap();
+    let mut cannot = builder("false", None, &ws);
+    worker(&ws).turn(&mut ws, &mut cannot, "Build it.", true, None).unwrap();
+    drop(cannot);
+    let saved = Workspace::open(&ws.root).unwrap().manifest;
+    assert_eq!((saved.agent_session.as_deref(), saved.agent_session_resumes), (Some("ses_opencode_1"), Some(false)));
 }

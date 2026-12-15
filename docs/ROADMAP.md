@@ -1756,6 +1756,19 @@ Owner: open · Status: in progress
       as read (`a_note_reaches_an_api_builder_between_tool_calls`)
       — claimed: justinjohn0306, branch feature/r2.2-notes-between-api-tool-calls
 - [ ] Session copies for other agents that keep sessions (ACP agents' `session/load`) (#451)
+- [x] An ACP builder's session is kept with where it lives (#2280): craft.json records the folder
+      it was opened in (`agent_session_dir`, sent to the agent absolute and in the system's own
+      form) and whether the agent can load it again (`agent_session_resumes`), and the project
+      page shows the agent, the session id, that folder, and says plainly when it can't continue
+      - claimed: ilijachrchev, branch bugfix/2280-opencode-acp-session
+- [ ] **decision**: `opencode acp` on OpenCode V2 may hand sessions to its shared background
+      service as `opencode run` did (pitfalls), which would file them away from the project's
+      folder; check with a real V2 whether its ACP mode needs `--standalone` (#2280)
+- [ ] A live check with OpenCode's ACP mode on Windows that the session shows up in its own list
+      for the project folder after a build (#2280); not run here
+- [ ] #2280's picked folder had only craft.json, with no feed.json or build-activity.log, though
+      every writer of those uses the project's own folder; needs the reporter's version and whether
+      a build ran there or only a chat (which runs in the investigation's folder, not the project's)
 - [x] Hermes Agent's native Windows install (`%LOCALAPPDATA%\hermes\bin`) is searched, so an app
       started before the install, or by a launcher, finds it (#116)
 - [x] `mcp_servers: null` (or `~`) in a Hermes `config.yaml` takes our entry like an empty table,

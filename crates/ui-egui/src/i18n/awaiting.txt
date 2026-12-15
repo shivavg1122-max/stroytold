@@ -146,6 +146,12 @@ the engine store
 a standard install folder
 an unpacked copy
 Ghidra {version}: {path}, from {source}.
+Builder's conversation
+{agent} session {id}
+Session {id}
+Opened in {folder}
+{agent} can't continue this conversation, so the next request starts a new one from the project.
+The builder
 Some searches didn't finish, so something may be missing: {searches}.
 coding agents other than OpenCode
 the server at {address}

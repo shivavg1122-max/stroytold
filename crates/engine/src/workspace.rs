@@ -526,6 +526,16 @@ pub struct Manifest {
     /// kept, so it is only resumed in Deep (it may have read the original there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_deep: Option<bool>,
+    /// The folder the agent opened `agent_session` in, as it was handed to the agent (ACP's
+    /// `cwd`): where the agent files the session among its own. None: not said by the agent's
+    /// protocol, or saved before this was kept. An older build drops it when it saves, which only
+    /// leaves the place unknown until the next turn records it again, so the format version stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_dir: Option<PathBuf>,
+    /// Whether the agent said it can continue `agent_session` (ACP's `loadSession`); `false`: the
+    /// next request starts a new conversation from the brief. None: not said, or not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_resumes: Option<bool>,
     /// The mode the current `capture/` was studied in (`true`: Deep); none: no study by this
     /// build recorded it (a failed study, or a capture copied in), so a run studies again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,6 +635,8 @@ impl Manifest {
             agent_session_by: None,
             toolchain: None,
             agent_session_deep: None,
+            agent_session_dir: None,
+            agent_session_resumes: None,
             capture_deep: None,
             allowed_actions: Vec::new(),
             last_reply: String::new(),
@@ -648,6 +660,21 @@ impl Manifest {
     /// continue it (#469). One saved before the agent was kept counts.
     pub fn agent_session_for(&self, agent: &str) -> Option<&str> {
         self.agent_session.as_deref().filter(|_| self.agent_session_by.as_deref().is_none_or(|a| a == agent))
+    }
+
+    /// Keep `session` as the coding agent's, with the folder it was opened in and whether the agent
+    /// can continue it when the agent said (`place`). Another session, or none, forgets where the
+    /// old one lived; the same one keeps what was known when the agent says nothing this time.
+    pub fn keep_agent_session(&mut self, session: Option<String>, place: Option<(PathBuf, bool)>) {
+        if session != self.agent_session {
+            self.agent_session_dir = None;
+            self.agent_session_resumes = None;
+        }
+        if let Some((dir, resumes)) = place.filter(|_| session.is_some()) {
+            self.agent_session_dir = Some(dir);
+            self.agent_session_resumes = Some(resumes);
+        }
+        self.agent_session = session;
     }
 
     /// The session `agent` saved in this mode. One saved before the mode was kept counts as
@@ -3630,6 +3657,27 @@ mod tests {
         let text = serde_json::to_string(&m).unwrap();
         let back: Manifest = serde_json::from_str(&text).unwrap();
         assert_eq!((back.agent_session_by.as_deref(), back.agent_session_deep), (Some("claude-code"), None));
+    }
+
+    /// #2280: where a builder's session lives goes with that session only. The same session keeps
+    /// what was known when the agent says nothing this time; another session, or none, forgets it.
+    #[test]
+    fn where_a_session_lives_goes_with_that_session() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create_at(&d.path().join("RustBrains"), "x", "A thing", TargetRef::None, None).unwrap();
+        let dir = ws.root.clone();
+        let place = |m: &Manifest| (m.agent_session_dir.clone(), m.agent_session_resumes);
+        ws.manifest.keep_agent_session(Some("ses_1".into()), Some((dir.clone(), false)));
+        ws.manifest.keep_agent_session(Some("ses_1".into()), None);
+        assert_eq!(place(&ws.manifest), (Some(dir.clone()), Some(false)), "the same session keeps its place");
+        ws.save().unwrap();
+        assert_eq!(place(&Workspace::open(&ws.root).unwrap().manifest), (Some(dir.clone()), Some(false)), "and craft.json keeps it");
+        ws.manifest.keep_agent_session(Some("ses_2".into()), None);
+        assert_eq!(place(&ws.manifest), (None, None), "another session's place isn't the old one's");
+        ws.manifest.keep_agent_session(Some("ses_2".into()), Some((dir.clone(), true)));
+        assert_eq!(place(&ws.manifest), (Some(dir.clone()), Some(true)));
+        ws.manifest.keep_agent_session(None, Some((dir, true)));
+        assert_eq!((ws.manifest.agent_session.as_deref(), place(&ws.manifest)), (None, (None, None)), "no session has no place");
     }
 
     /// A saved session is history only in the mode it ran in; one from before the mode was kept

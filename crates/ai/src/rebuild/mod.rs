@@ -1202,7 +1202,8 @@ impl Worker {
         let sees_pictures = !api_loop;
         // A session another coding agent saved can't be continued by this one (#469).
         if !api_loop && ws.manifest.agent_session_by.as_deref() != Some(entry.config.model.as_str()) {
-            ws.manifest.agent_session = ws.manifest.agent_session_for(&entry.config.model).map(str::to_string);
+            let kept = ws.manifest.agent_session_for(&entry.config.model).map(str::to_string);
+            ws.manifest.keep_agent_session(kept, None);
             ws.manifest.agent_session_by = Some(entry.config.model.clone());
             if ws.manifest.agent_session.is_none() {
                 ws.manifest.agent_session_deep = None;
@@ -1943,10 +1944,11 @@ impl Worker {
         Ok(())
     }
 
-    /// Keep the session the agent reported, with the mode it ran in; a lost one leaves neither.
-    fn remember_session(ws: &mut Workspace, session: Option<String>, deep: bool) -> Result<(), ToolError> {
+    /// Keep the session the agent reported, with the mode it ran in and, when the agent said,
+    /// where it lives (#2280); a lost one leaves none of them.
+    fn remember_session(ws: &mut Workspace, session: Option<String>, place: Option<crate::SessionPlace>, deep: bool) -> Result<(), ToolError> {
         ws.manifest.agent_session_deep = session.is_some().then_some(deep);
-        ws.manifest.agent_session = session;
+        ws.manifest.keep_agent_session(session, place.map(|p| (p.dir, p.resumes)));
         ws.save()
     }
 
@@ -1973,9 +1975,9 @@ impl Worker {
             let lost = result.is_err() && agent.session_lost();
             if lost {
                 // The id is for a session this computer doesn't have: never ask for it again.
-                Self::remember_session(ws, None, deep).map_err(|e| self.give_back_taken(ws, e))?;
+                Self::remember_session(ws, None, None, deep).map_err(|e| self.give_back_taken(ws, e))?;
             } else if let Some(id) = agent.session_id() {
-                Self::remember_session(ws, Some(id), deep)?;
+                Self::remember_session(ws, Some(id), agent.session_place(), deep)?;
             }
             // Our own loop held a request back at the spending limit: it was never sent, and the
             // turn carries on from it once the person allows (R5.3).

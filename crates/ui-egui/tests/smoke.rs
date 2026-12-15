@@ -6215,3 +6215,30 @@ fn saved_findings_are_browsed_and_asked_about_by_keyboard() {
         "the message shows its attachment"
     );
 }
+
+/// #2280: Project details says which agent has the builder's conversation, its id and the folder
+/// the agent filed it under, and says plainly when the agent can't continue it.
+#[test]
+fn project_details_say_where_the_builders_session_lives_and_when_it_cant_continue() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Experienced, true));
+        demo::fill_project(&mut a);
+        if let Some(ws) = a.workspace.as_mut() {
+            ws.manifest.agent_session = Some("ses_1".into());
+            ws.manifest.agent_session_by = Some("opencode".into());
+            ws.manifest.agent_session_dir = Some(std::path::PathBuf::from("/Users/me/Desktop/RustBrains"));
+            ws.manifest.agent_session_resumes = Some(true);
+        }
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("OpenCode session ses_1");
+    h.get_by_label("Opened in /Users/me/Desktop/RustBrains");
+    let cant = "OpenCode can't continue this conversation, so the next request starts a new one from the project.";
+    assert!(h.query_by_label(cant).is_none(), "an agent that can load it says nothing more");
+    if let Some(ws) = h.state_mut().workspace.as_mut() {
+        ws.manifest.agent_session_resumes = Some(false);
+    }
+    h.run_steps(3);
+    h.get_by_label(cant);
+}

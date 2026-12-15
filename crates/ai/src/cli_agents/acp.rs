@@ -69,6 +69,14 @@ pub fn model_args(agent: &str, model: Option<&str>) -> Vec<String> {
     }
 }
 
+/// The folder handed to the agent as `cwd`. ACP requires an absolute path, and the agent files its
+/// sessions under it, so it goes in the form the system writes (`\` on Windows): a relative or
+/// mixed-slash folder would file the session where nobody looking for the project finds it (#2280).
+fn session_dir(cwd: PathBuf) -> PathBuf {
+    let absolute = std::path::absolute(&cwd).unwrap_or(cwd);
+    PathBuf::from(craft_anything_platform::process::native_path(&absolute))
+}
+
 /// The ACP version we speak.
 const PROTOCOL_VERSION: u64 = 1;
 
@@ -219,7 +227,7 @@ impl AcpCore {
             backend: backend.into(),
             agent: agent.into(),
             agent_name: agent_name.into(),
-            cwd,
+            cwd: session_dir(cwd),
             mcp,
             resume,
             next_id: 0,
@@ -263,6 +271,12 @@ impl AcpCore {
     /// The agent's session, once it has one (to continue later with `session/load`).
     pub fn session_id(&self) -> Option<String> {
         self.session.clone()
+    }
+
+    /// Where the agent files the open session: the folder it was opened in, and whether the agent
+    /// said at `initialize` that it can load it again. None until a session is open.
+    pub fn session_place(&self) -> Option<crate::SessionPlace> {
+        self.session.as_ref().map(|_| crate::SessionPlace { dir: self.cwd.clone(), resumes: self.can_load })
     }
 
     /// The session a builder's turn was to continue can't be had ([`crate::Conversation::session_lost`]).
@@ -1030,6 +1044,10 @@ impl Conversation for AcpConversation {
         self.lock().as_ref().and_then(|s| s.core.session_id()).or_else(|| self.resume.clone())
     }
 
+    fn session_place(&self) -> Option<crate::SessionPlace> {
+        self.lock().as_ref().and_then(|s| s.core.session_place())
+    }
+
     /// A builder's saved session the agent couldn't continue (no `loadSession`, or a refused
     /// `session/load`): the run sends the brief to the new session instead of a follow-up.
     fn session_lost(&self) -> bool {
@@ -1164,6 +1182,25 @@ mod tests {
         AcpCore::new("Gemini", "gemini-cli", "Gemini CLI", PathBuf::from("/w/project"), mcp, resume.map(str::to_string))
     }
 
+    /// #2280: the agent files its session under the folder it's handed, so a relative folder goes
+    /// out absolute, and the open session says where it lives and whether the agent can load it.
+    #[test]
+    fn a_session_is_opened_in_an_absolute_folder_that_it_reports_with_its_resumability() {
+        for can_load in [true, false] {
+            let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+            let mut c = AcpCore::new("OpenCode", "opencode", "OpenCode", PathBuf::from("RustBrains"), mcp, None);
+            c.start();
+            let init = json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {"loadSession": can_load}}});
+            let new = sent(&c.line(&init.to_string()));
+            assert_eq!(new[0]["method"], "session/new");
+            let cwd = PathBuf::from(new[0]["params"]["cwd"].as_str().unwrap());
+            assert!(cwd.is_absolute() && cwd.ends_with("RustBrains"), "{cwd:?}");
+            assert_eq!(c.session_place(), None, "no session yet, so no place");
+            c.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_1"}}"#);
+            assert_eq!(c.session_place(), Some(crate::SessionPlace { dir: cwd, resumes: can_load }));
+        }
+    }
+
     fn sent(outs: &[Out]) -> Vec<Value> {
         outs.iter().filter_map(|o| if let Out::Send(l) = o { serde_json::from_str(l).ok() } else { None }).collect()
     }
@@ -1182,7 +1219,7 @@ mod tests {
         assert!(c.prompt("What does it do?").is_empty(), "held until the session is ready");
         let new = sent(&c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#));
         assert_eq!(new[0]["method"], "session/new");
-        assert_eq!(new[0]["params"]["cwd"], "/w/project");
+        assert_eq!(new[0]["params"]["cwd"], json!(session_dir(PathBuf::from("/w/project"))));
         assert_eq!(new[0]["params"]["mcpServers"][0]["name"], "craft-anything");
         assert!(new[0]["params"]["mcpServers"][0].get("type").is_none(), "only an adapter that asks sends type");
         assert_eq!(new[0]["params"]["mcpServers"][0]["env"], json!([]));

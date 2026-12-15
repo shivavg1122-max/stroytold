@@ -1598,6 +1598,29 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     });
 }
 
+/// The builder's saved session: the agent that has it and its id, the folder the agent filed it
+/// under, and plainly when the agent can't continue it. Only what craft.json says: drawing reads
+/// nothing from disk.
+fn builder_session(ui: &mut Ui, m: &craft_anything_engine::workspace::Manifest, id: &str, t: &Tokens) {
+    ui.add_space(theme::space::SM);
+    widgets::caption(ui, "Builder's conversation");
+    let agent = m.agent_session_by.as_deref().map(craft_anything_ai::cli_agents::display_for);
+    let line = match &agent {
+        Some(agent) => trf("{agent} session {id}", &[("agent", agent), ("id", id)]),
+        None => trf("Session {id}", &[("id", id)]),
+    };
+    ui.add(egui::Label::new(RichText::new(line).color(t.text_dim)).selectable(true).wrap());
+    if let Some(dir) = &m.agent_session_dir {
+        let folder = dir.display().to_string();
+        ui.add(egui::Label::new(RichText::new(trf("Opened in {folder}", &[("folder", &folder)])).color(t.text_dim)).selectable(true).wrap());
+    }
+    if m.agent_session_resumes == Some(false) {
+        let agent = agent.unwrap_or_else(|| tr("The builder"));
+        let text = trf("{agent} can't continue this conversation, so the next request starts a new one from the project.", &[("agent", &agent)]);
+        ui.label(RichText::new(text).color(t.warning));
+    }
+}
+
 fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let t = Tokens::get(ui.ctx());
     ui.add_space(theme::space::MD);
@@ -1623,6 +1646,12 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         ui.add_space(theme::space::SM);
         widgets::caption(ui, "Built with");
         ui.label(RichText::new(&m.stack).color(t.text_dim));
+    }
+    // Where the builder's conversation lives, to find it in the agent itself (#2280).
+    if !app.beginner()
+        && let Some(id) = m.agent_session.as_deref()
+    {
+        builder_session(ui, m, id, &t);
     }
     // The one thing to do with it, as wide as the panel.
     if outcome(app).is_some() {

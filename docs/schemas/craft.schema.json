@@ -26,6 +26,20 @@
         "null"
       ]
     },
+    "agent_session_dir": {
+      "description": "The folder the agent opened `agent_session` in, as it was handed to the agent (ACP's\n`cwd`): where the agent files the session among its own. None: not said by the agent's\nprotocol, or saved before this was kept. An older build drops it when it saves, which only\nleaves the place unknown until the next turn records it again, so the format version stays.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "agent_session_resumes": {
+      "description": "Whether the agent said it can continue `agent_session` (ACP's `loadSession`); `false`: the\nnext request starts a new conversation from the brief. None: not said, or not kept.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "allowed_actions": {
       "description": "Kinds of agent action the person allowed for this workspace (\"bash:npm\", \"web_fetch\"…).",
       "type": "array",

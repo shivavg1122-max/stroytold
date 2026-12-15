@@ -521,6 +521,15 @@ pub enum AgentEvent {
     },
 }
 
+/// Where a coding agent keeps its session, as far as its protocol says ([`Conversation::session_place`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPlace {
+    /// The folder the session was opened in, as the agent was given it (ACP's `cwd`).
+    pub dir: std::path::PathBuf,
+    /// The agent said it can continue the session later (ACP's `loadSession`).
+    pub resumes: bool,
+}
+
 /// A chat with the agent about the current session.
 pub trait Conversation: Send {
     fn send(&mut self, text: &str);
@@ -544,6 +553,11 @@ pub trait Conversation: Send {
     }
     /// A saved session to continue later, for agents that have one (agent CLIs).
     fn session_id(&self) -> Option<String> {
+        None
+    }
+    /// Where the agent keeps the session [`Self::session_id`] names, when its protocol says
+    /// (ACP: the folder it was opened in, and whether the agent can load it again). None: not said.
+    fn session_place(&self) -> Option<SessionPlace> {
         None
     }
     /// The saved session the last message was to continue isn't on this computer (the project

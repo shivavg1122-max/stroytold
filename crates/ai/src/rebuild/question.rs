@@ -220,7 +220,7 @@ fn forget_lost_session(root: &Path, lost: &str) -> Result<bool, ToolError> {
     if now.manifest.agent_session.as_deref() != Some(lost) {
         return Ok(false);
     }
-    now.manifest.agent_session = None;
+    now.manifest.keep_agent_session(None, None);
     now.manifest.agent_session_deep = None;
     now.save()?;
     Ok(true)
