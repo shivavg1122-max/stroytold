@@ -16,7 +16,8 @@ it, and what an attacker gains. We'll reply within a week and tell you what we'l
   effects.
 - A path that lets a coding agent act outside its project without approval.
 - A key, token or other secret reaching a log, a tool's output, evidence or the repository.
-- A plugin escaping its sandbox (WASM plugins import nothing; MCP plugins ask before each call).
+- A plugin escaping its sandbox (WASM plugins import nothing; MCP plugins ask before each call by default;
+  `consent = false` disables this per-call requirement, while other declared effects still apply).
 
 ## Supported versions
 

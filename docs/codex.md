@@ -170,10 +170,11 @@ against a real account, build the CLI and run the manual example:
 
 ```sh
 cargo build -p craft-anything-cli
-PATH="$PWD/target/debug:$PATH" cargo run -p craft-anything-ai --example codex_resume_smoke -- <model>
+PATH="$PWD/target/debug:$PATH" cargo run -p craft-anything-ai --example codex_resume_smoke
 ```
 
-The model argument is optional. The example uses the installed Codex's sign-in
+The model argument is optional; append `-- model-name` to select one.
+The example uses the installed Codex's sign-in
 and model allowance; it is not part of automated tests. It ignores Codex's user
 configuration for this check, calls the real `core_targets_list` MCP tool, creates
 one file in a temporary workspace using the workspace-write sandbox, then verifies

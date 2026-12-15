@@ -5,9 +5,9 @@ A release is whatever is on the `release` branch. Pushing to it makes
 draft GitHub Release, which a maintainer publishes once every job is green. Signing needs the
 maintainers' certificates (secrets of the `release` environment, which only the `release` branch can read), so a fork's run produces unsigned packages.
 
-`ci.yml` checks every pull request and every push to `main` once the repository is public; while
-it's private its jobs are skipped (they would cost Actions minutes), so run it by hand before a
-release: `gh workflow run ci.yml --ref main`. The other workflows (`freebsd.yml`,
+`ci.yml` checks every pull request and every push to `main` through the shared gate workflow,
+without a repository-visibility condition: private-repository runs can also consume Actions minutes.
+It can also be dispatched manually: `gh workflow run ci.yml --ref main`. The other workflows (`freebsd.yml`,
 `windows-arm64.yml`, `packaging-lint.yml`) run by hand (`gh workflow run <file>`).
 
 ## Cutting a release
