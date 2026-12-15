@@ -4688,6 +4688,8 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 - [x] A SquashFS image with extended attributes (mksquashfs keeps SELinux labels by default) lists its complete tree and file contents, with one note, taken from the superblock's xattr table, that the xattrs on any entry aren't read. It is no longer marked incomplete with a warning per extended file inode. It is not a restore that keeps the xattrs.
       — claimed: Agapenordev, branch bugfix/r3.12-squashfs-xattrs-complete
+- [x] A `.bz2` written as concatenated streams (pbzip2, one per chunk) decompresses whole, as `bzip2 -d` does: the decoder stopped after the first stream, and firmware extraction unpacked each stream on its own, so a tar spanning them lost the files across stream boundaries without a word
+      — #2728
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.

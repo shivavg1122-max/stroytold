@@ -13,7 +13,7 @@ use craft_anything_formats::{decompress, tarcpio, zip};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -408,6 +408,8 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         }
         scan_truncated |= scan.truncated;
         let regions = scan.regions;
+        // Later bzip2 streams an earlier region already read (pbzip2 writes one stream per chunk).
+        let mut read_with_earlier: BTreeSet<usize> = BTreeSet::new();
         for (k, r) in regions.iter().enumerate() {
             ctx.cancel.check()?;
             let start = usize::try_from(r.offset).unwrap_or(usize::MAX);
@@ -423,6 +425,10 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             }
             if r.unpack == Unpack::Carve {
                 *not_unpacked.entry(r.kind).or_default() += 1;
+                continue;
+            }
+            // Carved above, and its data is already in the earlier region's output.
+            if r.kind == "bzip2" && read_with_earlier.contains(&start) {
                 continue;
             }
             let level = job.level + 1;
@@ -452,7 +458,23 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                     decompress_into(&mut produced, &sub, decompress::lzma(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
                 }
                 (Unpack::Decompress, "bzip2") => {
-                    decompress_into(&mut produced, &sub, decompress::bzip2(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
+                    // The streams after this one continue its data (a tar can span them), so read
+                    // them together, from here to the end of the data.
+                    let cancel = ctx.cancel.clone();
+                    let streams = decompress::bzip2_streams(job.data.get(start..).unwrap_or(slice), w.remaining(), &|| cancel.is_cancelled());
+                    ctx.cancel.check()?;
+                    let streams = streams.map(|read| {
+                        read_with_earlier.extend(read.starts.iter().map(|s| start + s));
+                        if let Some((at, e)) = read.failed {
+                            let offset = r.offset.saturating_add(job.base).saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
+                            w.skip(
+                                &format!("{label}.extracted"),
+                                format!("the bzip2 stream at {offset:#x} can't be read ({e}); the streams before it were kept"),
+                            );
+                        }
+                        read.out
+                    });
+                    decompress_into(&mut produced, &sub, streams.map_err(|e| e.to_string()), &mut w, &label)
                 }
                 (Unpack::Decompress, "zstd") => {
                     decompress_into(&mut produced, &sub, decompress::zstd(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
@@ -797,6 +819,51 @@ mod tests {
             assert_eq!(got, content, "{kind}");
             std::fs::remove_dir_all(&out).unwrap();
         }
+    }
+
+    /// pbzip2 writes a `.bz2` as one stream per chunk, and what's inside (a tar, say) runs across
+    /// them: the streams are decompressed together, once, not each on its own.
+    #[test]
+    fn concatenated_bzip2_streams_unpack_as_one() {
+        // `b"first stream\n"` and `b"second stream\n"`, each compressed by Python 3.13's `bz2.compress`.
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let mut data = hex("425a68393141592653592a045d3800000251800010400023221c002000310030201a62730b4908271e2ee48a70a1205408ba70");
+        data.extend(hex("425a683931415926535984529094000005d180001040002e039c0020002200d0d040d0340504bd384f1e1e2ee48a70a12108a52128"));
+        let p = craft_anything_testkit::temp_file("data.bz2", &data);
+        let e = Engine::new(crate::testing::session());
+        let out = fresh_out("bz");
+        let v = call(&e, "firmware_image_extract", json!({"path": p, "output_directory": out}));
+        let outputs = v["result"]["outputs"].to_string();
+        assert_eq!(std::fs::read(out.join("0-bzip2.extracted/decompressed.bin")).unwrap_or_default(), b"first stream\nsecond stream\n", "{outputs}");
+        let decompressed = v["result"]["outputs"].as_array().unwrap().iter().filter(|o| o["action"] == "decompressed").count();
+        assert_eq!(decompressed, 1, "the second stream isn't unpacked again on its own: {outputs}");
+        let carved: Vec<u64> =
+            v["result"]["outputs"].as_array().unwrap().iter().filter(|o| o["action"] == "carved").filter_map(|o| o["offset"].as_u64()).collect();
+        assert_eq!(carved, [0, 51], "each stream's compressed bytes are carved: {outputs}");
+        assert_eq!(v["coverage"]["status"], "complete");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// A later stream that can't be read keeps what the streams before it gave, says so, and is
+    /// tried only once more on its own, not with every stream after it again.
+    #[test]
+    fn a_damaged_later_bzip2_stream_keeps_the_earlier_ones_and_says_so() {
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let first = hex("425a68393141592653592a045d3800000251800010400023221c002000310030201a62730b4908271e2ee48a70a1205408ba70");
+        let second = hex("425a683931415926535984529094000005d180001040002e039c0020002200d0d040d0340504bd384f1e1e2ee48a70a12108a52128");
+        let data = [first.clone(), first.clone(), second[..second.len() - 6].to_vec()].concat();
+        let p = craft_anything_testkit::temp_file("cut.bz2", &data);
+        let e = Engine::new(crate::testing::session());
+        let out = fresh_out("bz-cut");
+        let v = call(&e, "firmware_image_extract", json!({"path": p, "output_directory": out}));
+        let outputs = v["result"]["outputs"].to_string();
+        assert_eq!(std::fs::read(out.join("0-bzip2.extracted/decompressed.bin")).unwrap_or_default(), b"first stream\nfirst stream\n", "{outputs}");
+        let skipped = v["result"]["skipped"].to_string();
+        assert!(skipped.contains("the bzip2 stream at 0x66 can't be read") && skipped.contains("the streams before it were kept"), "{skipped}");
+        assert_eq!(v["coverage"]["status"], "partial");
+        let decompressed = v["result"]["outputs"].as_array().unwrap().iter().filter(|o| o["action"] == "decompressed").count();
+        assert_eq!(decompressed, 1, "the second stream, read with the first, isn't decoded again: {outputs}");
+        std::fs::remove_dir_all(&out).unwrap();
     }
 
     #[test]
