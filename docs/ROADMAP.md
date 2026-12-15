@@ -2118,6 +2118,13 @@ Owner: open · Status: in progress
       not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
       inactive cases; commit `8a797cd3`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
+- [x] A Cargo target table keyed by a literal triple is matched by rebuilding the triple from the
+      host's parts, so a near miss counts: on `x86_64-unknown-linux-gnu`,
+      `[target.x86_64-unknown-linux-gnueabi.dependencies]` is read as this build's, and a table
+      for a target whose environment spelling the code can't rebuild (an x32 target's `gnux32`,
+      Mac Catalyst's `macabi`) is left out. Match Cargo's exact `TARGET` from a build script
+      instead, and cover the exact and near-miss cases (review of #2604); PR #2715
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-exact-target-triple
 - [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
       `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
       `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,

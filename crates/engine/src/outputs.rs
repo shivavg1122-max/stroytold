@@ -566,13 +566,19 @@ pub fn npm_script(app: &Path, script: &str) -> Option<String> {
     pkg.get("scripts")?.get(script)?.as_str().map(str::to_string)
 }
 
-/// The crates `app`'s Cargo.toml depends on for this computer's build target, by package name
-/// (`engine = { package = "bevy" }` is bevy): the top-level `[dependencies]` plus every
-/// `[target.…dependencies]` table Cargo selects here, whether its key is a `cfg(…)` expression or
-/// the host's target triple. A table for another target, or one whose `cfg` this code can't read
-/// (a feature, say), is left out, so a dependency for a platform this build doesn't target isn't
-/// treated as installed. Empty without a readable Cargo.toml. The build target is the host's: a
-/// Cargo `build.target` or `--target` isn't read.
+/// The exact target triple Cargo builds this crate for, from `build.rs`'s `TARGET`. Empty when
+/// it wasn't built by Cargo; no literal target table matches then, while `cfg(…)` still works.
+const BUILD_TARGET: &str = match option_env!("BUILD_TARGET") {
+    Some(target) => target,
+    None => "",
+};
+
+/// The crates `app`'s Cargo.toml depends on for the target Cargo builds this program for, by
+/// package name (`engine = { package = "bevy" }` is bevy): the top-level `[dependencies]` plus
+/// every `[target.…dependencies]` table that applies here, whether its key is a `cfg(…)`
+/// expression or this build's exact target triple. A table for another target, or one whose
+/// `cfg` this code can't read (a feature, say), is left out, so a dependency for a platform this
+/// build doesn't target isn't treated as installed. Empty without a readable Cargo.toml.
 pub fn cargo_dependencies(app: &Path) -> Vec<String> {
     let manifest: Option<toml::Table> = std::fs::read_to_string(app.join("Cargo.toml")).ok().and_then(|t| t.parse().ok());
     let Some(manifest) = manifest else { return Vec::new() };
@@ -598,9 +604,8 @@ fn cargo_dependency_names(table: Option<&toml::Value>) -> Vec<String> {
 }
 
 /// Whether a `[target.<key>]` table applies to the build Cargo runs on this computer: a `cfg(…)`
-/// expression Rust would select here, or a target triple with this host's architecture, OS,
-/// vendor and environment. An unreadable predicate doesn't apply, so another target's dependency
-/// can't look installed.
+/// expression Rust would select here, or this build's exact target triple. An unreadable
+/// predicate doesn't apply, so another target's dependency can't look installed.
 fn cargo_target_matches(key: &str) -> bool {
     let key = key.trim();
     if let Some(inner) = key.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
@@ -798,89 +803,16 @@ fn cfg_value(key: &str, value: &str) -> Option<bool> {
     }
 }
 
-/// Whether a target triple names this computer's build target. The triple's architecture, OS,
-/// vendor and environment are compared with the host's; a part this code can't read keeps the
-/// table out, so another target's dependency isn't counted.
+/// Whether a `[target.<key>]` table's literal target triple is the one Cargo builds this program
+/// for. The exact triple comes from Cargo's `TARGET` at build time, so a near miss (another
+/// environment, OS or architecture) doesn't count.
 fn target_triple_matches(triple: &str) -> bool {
-    let mut parts = triple.split('-');
-    let (Some(arch), Some(vendor), Some(os)) = (parts.next(), parts.next(), parts.next()) else { return false };
-    let os = match os {
-        "darwin" => "macos",
-        "win32" => "windows",
-        other => other,
-    };
-    if os != std::env::consts::OS || !arch_matches(arch) {
-        return false;
-    }
-    if host_target_vendor().is_some_and(|host| vendor != host) {
-        return false;
-    }
-    match (parts.next(), host_target_env()) {
-        (Some(env), Some(host)) if !env_matches(env, host) => false,
-        (Some(_), None) => false,
-        _ => true,
-    }
-}
-
-/// Whether a target triple's environment segment is this host's. `gnu` also covers the ARM EABI
-/// spellings of the same environment (`gnueabihf`, `gnueabi`), and `musl` its `musleabi` ones; an
-/// ABI this code doesn't know (`gnux32`, `gnuabiv2`) doesn't match.
-fn env_matches(triple: &str, host: &str) -> bool {
-    triple == host || triple.strip_prefix(host).is_some_and(|rest| rest.starts_with("eabi"))
-}
-
-/// Whether a target triple's architecture names this computer's.
-fn arch_matches(arch: &str) -> bool {
-    let host = std::env::consts::ARCH;
-    arch == host
-        || (host == "x86" && matches!(arch, "i386" | "i586" | "i686"))
-        || (host == "arm" && arch.starts_with("arm"))
-        || (host == "aarch64" && arch == "arm64")
-}
-
-fn host_target_vendor() -> Option<&'static str> {
-    if cfg!(target_vendor = "apple") {
-        Some("apple")
-    } else if cfg!(target_vendor = "pc") {
-        Some("pc")
-    } else if cfg!(target_vendor = "unknown") {
-        Some("unknown")
-    } else if cfg!(target_vendor = "fortanix") {
-        Some("fortanix")
-    } else if cfg!(target_vendor = "nvidia") {
-        Some("nvidia")
-    } else if cfg!(target_vendor = "sony") {
-        Some("sony")
-    } else if cfg!(target_vendor = "sun") {
-        Some("sun")
-    } else if cfg!(target_vendor = "wrs") {
-        Some("wrs")
-    } else {
-        None
-    }
-}
-
-fn host_target_env() -> Option<&'static str> {
-    if cfg!(target_env = "gnu") {
-        Some("gnu")
-    } else if cfg!(target_env = "msvc") {
-        Some("msvc")
-    } else if cfg!(target_env = "musl") {
-        Some("musl")
-    } else if cfg!(target_env = "sgx") {
-        Some("sgx")
-    } else if cfg!(target_env = "uclibc") {
-        Some("uclibc")
-    } else if cfg!(target_env = "newlib") {
-        Some("newlib")
-    } else {
-        None
-    }
+    !BUILD_TARGET.is_empty() && triple == BUILD_TARGET
 }
 
 #[cfg(test)]
 mod cargo_target_tests {
-    use super::{cargo_dependencies, cargo_target_matches, env_matches};
+    use super::{BUILD_TARGET, cargo_dependencies, cargo_target_matches, target_triple_matches};
 
     fn app(manifest: &str) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -951,39 +883,26 @@ eframe = "0.37"
         assert!(!cargo_target_matches("cfg(target_feature = \"sse2\")"));
         let os = format!("cfg(target_os = \"{}\")", std::env::consts::OS);
         assert!(cargo_target_matches(&os), "{os}");
-        assert!(env_matches("gnueabihf", "gnu"));
-        assert!(env_matches("musleabi", "musl"));
-        assert!(!env_matches("gnux32", "gnu"));
-        assert!(!env_matches("gnuabiv2", "gnu"));
-    }
-
-    fn host_triple_like() -> String {
-        let os = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
-        let vendor = if cfg!(target_vendor = "apple") {
-            "apple"
-        } else if cfg!(target_vendor = "pc") {
-            "pc"
-        } else {
-            "unknown"
-        };
-        let env = if cfg!(target_env = "msvc") {
-            "-msvc"
-        } else if cfg!(target_env = "gnu") {
-            "-gnu"
-        } else {
-            ""
-        };
-        format!("{}-{}-{}{}", std::env::consts::ARCH, vendor, os, env)
     }
 
     #[test]
     fn a_target_triple_for_this_computer_counts_and_another_does_not() {
-        let host = host_triple_like();
+        assert!(!BUILD_TARGET.is_empty(), "Cargo's target is known");
+        assert!(target_triple_matches(BUILD_TARGET), "{BUILD_TARGET}");
         let other = if cfg!(windows) { "x86_64-unknown-linux-gnu" } else { "x86_64-pc-windows-msvc" };
-        let d = app(&format!("[target.'{host}'.dependencies]\neframe = \"0.37\"\n[target.'{other}'.dependencies]\nbevy = \"0.15\"\n"));
+        assert!(!target_triple_matches(other), "{other}");
+        // The old matcher treated `gnu` followed by `eabi` (`gnueabi`, `gnueabihf`) as this
+        // host's environment, so a table for another target counted here. Cargo selects only the
+        // exact triple.
+        let near = format!("{BUILD_TARGET}eabi");
+        assert!(!target_triple_matches(&near), "the exact triple is required: {near}");
+        let d = app(&format!(
+            "[target.'{BUILD_TARGET}'.dependencies]\neframe = \"0.37\"\n[target.'{other}'.dependencies]\nbevy = \"0.15\"\n[target.'{near}'.dependencies]\nnothere = \"1\"\n"
+        ));
         let deps = cargo_dependencies(d.path());
-        assert!(deps.contains(&"eframe".to_string()), "{host}");
+        assert!(deps.contains(&"eframe".to_string()), "{BUILD_TARGET}");
         assert!(!deps.contains(&"bevy".to_string()), "{other}");
+        assert!(!deps.contains(&"nothere".to_string()), "{near}");
     }
 }
 
