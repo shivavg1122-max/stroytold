@@ -4688,6 +4688,8 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 - [x] A SquashFS image with extended attributes (mksquashfs keeps SELinux labels by default) lists its complete tree and file contents, with one note, taken from the superblock's xattr table, that the xattrs on any entry aren't read. It is no longer marked incomplete with a warning per extended file inode. It is not a restore that keeps the xattrs.
       — claimed: Agapenordev, branch bugfix/r3.12-squashfs-xattrs-complete
+- [x] XZ diagnostics name a SHA-256 check declared in the stream header or a recognized BCJ or delta filter declared in the first block header when the decoder rejects that feature.
+      — claimed: Agapenordev, branch bugfix/r3.12-xz-unsupported-features
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.
