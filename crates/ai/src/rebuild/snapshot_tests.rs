@@ -16,6 +16,7 @@ fn run(ws: &Workspace) -> (RebuildRun, Sender<RunEvent>, Arc<Mutex<feed::FeedLog
         root: ws.root.clone(),
         started: Instant::now(),
         activity,
+        held: Vec::new(),
     };
     (run, tx, feed)
 }
