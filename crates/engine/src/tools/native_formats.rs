@@ -838,6 +838,45 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn triage_keeps_quoted_flutter_markers_as_hints_without_a_verdict() {
+        // #2738: Craft's own native binary contains its detector's strings. They are not an
+        // engine import, a Dart snapshot or an installed Flutter layout.
+        for (name, mut program) in [("sample.exe", tk::pe64()), ("sample.elf", tk::elf64(tk::ElfArch::X86_64, false).0), ("sample.macho", tk::macho64())] {
+            program.extend_from_slice(b"flutter_assets\0flutter_windows.dll\0libflutter_linux_gtk.so\0FlutterMacOS\0FlutterDesktop\0");
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join(name);
+            std::fs::write(&path, &program).unwrap();
+            let e = engine_with(name, &program);
+            for params in [json!({}), json!({"path": path})] {
+                let r = call(&e, "core_target_triage", params);
+                let result = &r["result"];
+                assert!(result.get("flutter").is_none(), "{name}: {result}");
+                assert!(result["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "weak"), "{name}: {result}");
+                let plain = result["plain_english"].as_str().unwrap();
+                assert!(!plain.contains("Flutter") && !plain.contains("Dart"), "{name}: {plain}");
+                let steps = result["next_steps"].as_array().unwrap();
+                assert!(!steps.iter().any(|s| matches!(s["tool"].as_str(), Some("app_folder_explain" | "android_flutter_identify"))), "{name}: {steps:?}");
+                assert!(steps.iter().any(|s| s["tool"] == "native_functions_list"), "{name}: {steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn triage_recognizes_flutter_engine_imports_without_companion_files() {
+        for (name, program) in [
+            ("runner.exe", tk::flutter::flutter_windows_exe()),
+            ("runner.elf", tk::flutter::flutter_linux_exe()),
+            ("runner.macho", tk::flutter::flutter_macos_exe()),
+        ] {
+            let e = engine_with(name, &program);
+            let r = call(&e, "core_target_triage", json!({}));
+            assert_eq!(r["result"]["flutter"]["confidence"], "observed", "{name}: {}", r["result"]);
+            assert!(r["result"]["flutter"]["files"].as_array().unwrap().is_empty(), "{name}: {}", r["result"]);
+            assert!(r["summary"].as_str().unwrap().contains("Flutter"), "{name}: {}", r["summary"]);
+        }
+    }
+
+    #[test]
     fn flutter_folder_step_opens_the_linux_install_or_enclosing_mac_app() {
         let e = engine_with("craft.exe", &tk::pe64());
         for (folder, runner, mut program) in
@@ -849,6 +888,10 @@ mod tests {
             std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
             program.extend_from_slice(b"flutter_assets");
             std::fs::write(&exe, program).unwrap();
+            let engine = if folder == "installed" { "lib/libflutter_linux_gtk.so" } else { "Contents/Frameworks/FlutterMacOS.framework/FlutterMacOS" };
+            let engine = install.join(engine);
+            std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
+            std::fs::write(&engine, tk::flutter::libflutter_so()).unwrap();
             let r = call(&e, "core_target_triage", json!({"path": exe}));
             let step = &r["result"]["next_steps"][0];
             assert_eq!(step["tool"], "app_folder_explain");
@@ -860,20 +903,17 @@ mod tests {
     #[test]
     fn triage_finds_a_flutter_build_beside_a_windows_program() {
         // #2227: data/flutter_assets and data/app.so beside the program are observed and point the
-        // reader at app.so; the same program on its own is only inferred from its text.
+        // reader at app.so; the same program on its own has only a weak text hint (#2738).
         let e = engine_with("craft.exe", &tk::pe64());
         let program = tk::flutter::pe_mentioning_flutter();
         let alone = tempfile::tempdir().unwrap();
         let exe = alone.path().join("localsend_app.exe");
         std::fs::write(&exe, &program).unwrap();
         let r = call(&e, "core_target_triage", json!({"path": exe.to_string_lossy()}));
-        assert_eq!(r["result"]["flutter"]["confidence"], "inferred", "{}", r["result"]);
-        assert_eq!(r["result"]["flutter"]["dart_code"], serde_json::Value::Null);
+        assert!(r["result"].get("flutter").is_none(), "{}", r["result"]);
+        assert!(r["result"]["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "weak"));
         assert_eq!(r["confidence"], "inferred");
-        let step = &r["result"]["next_steps"][0];
-        assert_eq!(step["tool"], "app_folder_explain");
-        assert_eq!(step["args"]["path"], alone.path().display().to_string());
-        assert!(call(&e, "app_folder_explain", step["args"].clone())["result"].is_object());
+        assert!(!r["result"]["next_steps"].as_array().unwrap().iter().any(|s| s["tool"] == "app_folder_explain"));
 
         let built = tempfile::tempdir().unwrap();
         let exe = built.path().join("localsend_app.exe");
@@ -895,7 +935,7 @@ mod tests {
         // A file where the assets folder should be, or a folder named like app.so, isn't the layout.
         let wrong = tempfile::tempdir().unwrap();
         let exe = wrong.path().join("craft.exe");
-        std::fs::write(&exe, tk::pe64()).unwrap();
+        std::fs::write(&exe, program).unwrap();
         std::fs::create_dir_all(wrong.path().join("data").join("app.so")).unwrap();
         std::fs::write(wrong.path().join("data").join("flutter_assets"), b"").unwrap();
         let r = call(&e, "core_target_triage", json!({"path": exe.to_string_lossy()}));

@@ -130,7 +130,7 @@ pub fn triage_beside(bin: &Binary, data: &[u8], file_name: &str, beside: &[(Flut
     }
     let dart = beside.iter().find(|(f, _)| f.role == FlutterRole::DartCode).map(|(_, p)| p.as_str());
     let mut r = triage_hints(bin, data, file_name, &hints, dart);
-    let Some(flutter) = hints.iter().find(|h| h.id == "flutter") else {
+    let Some(flutter) = hints.iter().find(|h| h.id == "flutter" && h.strength == "strong") else {
         return r;
     };
     let where_dart = match bin.format {
@@ -146,7 +146,7 @@ pub fn triage_beside(bin: &Binary, data: &[u8], file_name: &str, beside: &[(Flut
     r.summary.push_str(&sentence);
     r.result["plain_english"] = json!(r.summary);
     r.result["flutter"] = json!({
-        "confidence": if flutter.strength == "strong" { Confidence::Observed } else { Confidence::Inferred },
+        "confidence": Confidence::Observed,
         "evidence": flutter.evidence,
         "dart_code": dart,
         "files": beside.iter().map(|(f, p)| json!({"role": f.role.id(), "path": p})).collect::<Vec<_>>(),
@@ -187,7 +187,10 @@ fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart
         "core" => "a crash dump (memory of a program that crashed)",
         _ => "a program",
     };
-    let lang: Vec<&Hint> = hints.iter().filter(|h| matches!(h.category, "language" | "runtime" | "framework")).collect();
+    // Any program can quote Flutter's marker strings, including this detector. Keep that weak
+    // evidence in toolchain_hints without turning it into a Flutter verdict or Dart guidance.
+    let lang: Vec<&Hint> =
+        hints.iter().filter(|h| matches!(h.category, "language" | "runtime" | "framework") && (h.id != "flutter" || h.strength == "strong")).collect();
     let packers: Vec<&Hint> = hints.iter().filter(|h| matches!(h.category, "packer" | "protector" | "installer")).collect();
     let has = |id: &str| hints.iter().any(|h| h.id == id);
     // An AnyCPU .NET assembly has a 32-bit PE header but runs at the machine's own size.
@@ -242,7 +245,7 @@ fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart
         toolsets.push("javascript");
         tools.insert(0, ("js_app_map", "the app's logic is JavaScript inside resources/app.asar, not in this file"));
     }
-    if has("flutter") && dart_path.is_none() {
+    if hints.iter().any(|h| h.id == "flutter" && h.strength == "strong") && dart_path.is_none() {
         if matches!(os, "Windows" | "Mac") || (os == "Linux" && bin.kind == "executable") {
             toolsets.push("formats");
             tools
@@ -1286,8 +1289,8 @@ mod tests {
 
     #[test]
     fn triage_names_a_desktop_flutter_build_and_its_dart_code() {
-        // #2227: the engine import or the files beside the program are observed; text alone is
-        // inferred; a plain program says nothing about Flutter.
+        // #2227, #2738: imports and companion files identify Flutter. Quoted text stays a weak
+        // hint without a Flutter verdict or Dart-specific guidance.
         let pe = tk::flutter::flutter_windows_exe();
         let bin = craft_anything_formats::parse_binary(&pe).unwrap();
         let t = triage(&bin, &pe, "localsend_app.exe");
@@ -1298,7 +1301,12 @@ mod tests {
         let text = tk::flutter::pe_mentioning_flutter();
         let bin = craft_anything_formats::parse_binary(&text).unwrap();
         let t = triage(&bin, &text, "app.exe");
-        assert_eq!(t.result["flutter"]["confidence"], "inferred", "{}", t.result);
+        assert!(t.result.get("flutter").is_none(), "{}", t.result);
+        assert!(!t.summary.contains("Flutter") && !t.summary.contains("Dart"), "{}", t.summary);
+        assert!(t.result["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "weak"));
+        assert!(
+            !t.result["next_steps"].as_array().unwrap().iter().any(|s| matches!(s["tool"].as_str(), Some("app_folder_explain" | "android_flutter_identify")))
+        );
         assert_eq!(t.confidence, Confidence::Inferred);
 
         let dart = r"C:\Apps\LocalSend\data\app.so".to_string();
