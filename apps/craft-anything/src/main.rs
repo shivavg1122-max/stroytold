@@ -667,7 +667,7 @@ mod graphics_tests {
     fn a_panic_after_the_window_showed_is_resumed() {
         let resumed = std::panic::catch_unwind(|| {
             let run: std::thread::Result<eframe::Result> = Err(Box::new("a bug in a frame"));
-            let _ = start_result(run, true);
+            start_result(run, true).expect("a panic after the window showed must not come back as a result");
         });
         let payload = resumed.expect_err("the panic must be resumed");
         assert_eq!(panic_text(payload.as_ref()), "a bug in a frame");

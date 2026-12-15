@@ -51,9 +51,25 @@ pub fn last_start(dir: &Path) -> Option<String> {
 /// holds it: when not (a folder that can't be written to, or another start under way), a failure
 /// of this start can't be seen. Best effort otherwise: that only means no fallback.
 pub fn begin(dir: &Path, record: &str) -> bool {
-    let _ = std::fs::create_dir_all(dir);
+    // To stderr, not the log: `desktop.log` lives in this same folder and is dropped when the
+    // folder can't be used, which is the case this says.
+    begin_with(dir, record, &mut |message| eprintln!("{message}"))
+}
+
+/// [`begin`], with `report` for the first failure to create the folder or open the mark.
+fn begin_with(dir: &Path, record: &str, report: &mut dyn FnMut(String)) -> bool {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        report(format!("start mark: cannot create {}: {e}", dir.display()));
+        return false;
+    }
     // Not truncated: the mark may be locked by a start that is still going.
-    let Ok(mut mark) = OpenOptions::new().write(true).create(true).truncate(false).open(marker(dir)) else { return false };
+    let mut mark = match OpenOptions::new().write(true).create(true).truncate(false).open(marker(dir)) {
+        Ok(mark) => mark,
+        Err(e) => {
+            report(format!("start mark: cannot open {}: {e}", marker(dir).display()));
+            return false;
+        }
+    };
     if mark.try_lock().is_err() {
         return false;
     }
@@ -72,7 +88,11 @@ pub fn release() {
 /// Called once the window is open.
 pub fn opened(dir: &Path) {
     say_opened();
-    let _ = std::fs::remove_file(marker(dir));
+    if let Err(e) = std::fs::remove_file(marker(dir))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("start mark: cannot remove {}: {e}", marker(dir).display());
+    }
 }
 
 /// Writes [`OPENED`] in this start's mark through the handle it holds, and lets go of it: so a mark
@@ -135,8 +155,24 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("not-a-folder");
         std::fs::write(&file, "").unwrap();
-        assert!(!begin(&file, "chosen gl"), "said, so the choice isn't used");
+        let mut reports = Vec::new();
+        assert!(!begin_with(&file, "chosen gl", &mut |m| reports.push(m)), "said, so the choice isn't used");
+        assert_eq!(reports.len(), 1, "the first failure is said once, with no second one after it: {reports:?}");
+        assert!(reports[0].contains("cannot create"), "{reports:?}");
+        assert!(!begin_with(&file, "chosen gl", &mut |_| {}));
         assert_eq!(last_start(&file), None);
         opened(&file);
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_opened_is_said_once_and_means_no_fallback() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let d = tempfile::tempdir().unwrap();
+        // The folder is fine; a folder sits where the mark should be.
+        std::fs::create_dir(marker(d.path())).unwrap();
+        let mut reports = Vec::new();
+        assert!(!begin_with(d.path(), "chosen gl", &mut |m| reports.push(m)));
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains("cannot open"), "{reports:?}");
     }
 }
