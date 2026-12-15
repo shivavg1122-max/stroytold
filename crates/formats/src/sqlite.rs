@@ -1463,11 +1463,11 @@ fn hex_blob_bytes(quoted: &str) -> Option<Vec<u8>> {
 }
 
 /// A literal DEFAULT as SQLite reads it into a column of this affinity: `NULL`, booleans, quoted
-/// or bare words, `X'…'`, numbers (with optional digit separators), hex integers and a
-/// parenthesized literal; anything else (an expression, a keyword) stays unknown. A TEXT column
-/// reads a number as text; a NUMERIC or REAL column reads
-/// text that is a number as that number (a REAL column then turns a whole number into a REAL, as
-/// it does for stored values); a BLOB column, or one with no type, keeps the literal's own type.
+/// or bare words, `X'…'` (with an optional sign), numbers (with optional digit separators), hex
+/// integers and a parenthesized literal; anything else (an expression, a keyword) stays unknown.
+/// A TEXT column reads a number as text; a NUMERIC or REAL column reads text that is a number as
+/// that number (a REAL column then turns a whole number into a REAL, as it does for stored
+/// values); a BLOB column, or one with no type, keeps the literal's own type.
 fn literal_default(tokens: &[&str], affinity: Affinity) -> Option<CellValue> {
     literal_value(tokens, affinity, true)
 }
@@ -1737,22 +1737,38 @@ fn number_kind(text: &str) -> Option<bool> {
     (numeric && text.parse::<f64>().is_ok()).then(|| !text.contains(['.', 'e', 'E']))
 }
 
-/// A `-X'…'` default: SQLite reads the blob's bytes as text, takes the number at their start
-/// (zero when none starts them), negates it, and reads it with the column's affinity.
+/// A `-X'…'` default: SQLite negates the number at the start of the blob's bytes (`X'3132'` is
+/// 12, so `-X'3132'` is -12) and reads the result with the column's affinity. A blob whose bytes
+/// hold no number at all is 0 (`X'41'` is `A`, so `-X'41'` is 0).
 fn negated_blob_default(bytes: &[u8], affinity: Affinity) -> Option<CellValue> {
     let text = String::from_utf8_lossy(bytes);
-    let prefix = numeric_prefix(&text);
-    let number = if prefix.is_empty() { CellValue::Int(0) } else { numeric_value(prefix)? };
-    let negated = match number {
-        CellValue::Int(n) => n.checked_neg().map_or_else(|| CellValue::Real(-(n as f64)), CellValue::Int),
-        CellValue::Real(real) => CellValue::Real(-real),
-        _ => return None,
-    };
-    match (affinity, negated) {
-        (Affinity::Text, CellValue::Int(n)) => Some(text_value(n.to_string().as_bytes())),
-        (Affinity::Text, CellValue::Real(real)) => Some(text_value(real_text(real).as_bytes())),
-        (Affinity::Real, CellValue::Int(n)) => Some(CellValue::Real(n as f64)),
-        (_, value) => finite(value),
+    let number = numeric_prefix(&text);
+    if number.is_empty() {
+        return Some(integer_default(0, affinity));
+    }
+    // An integer spelling keeps its exact value, which a REAL can't hold past 2^53.
+    if let Ok(n) = number.parse::<i64>()
+        && let Some(negated) = n.checked_neg()
+    {
+        return Some(integer_default(negated, affinity));
+    }
+    // A number with a fraction or exponent, an integer past 64 bits, or the negation of
+    // `-9223372036854775808` (2^63, which SQLite keeps as a REAL).
+    let value = number.parse::<f64>().ok()?;
+    // Before negating, SQLite's numeric scan takes a whole REAL as an INTEGER only inside
+    // [-2^51, 2^51) (`sqlite3RealSameAsInt`): `X'342E30'` (4.0) is -4, `2251799813685248.0` stays a REAL.
+    const EXACT: f64 = 2_251_799_813_685_248.0;
+    if value.fract() == 0.0 && (-EXACT..EXACT).contains(&value) {
+        return Some(integer_default(-(value as i64), affinity));
+    }
+    let negated = -value;
+    match affinity {
+        // A TEXT column keeps SQLite's spelling of an infinity, as other number literals here do.
+        Affinity::Text => Some(text_value(real_text(negated).as_bytes())),
+        // NUMERIC affinity (an INT column's too) still makes a whole REAL an INTEGER when it fits
+        // strictly inside 64 bits: SQLite keeps -2^63 itself as a REAL.
+        Affinity::Numeric if negated.fract() == 0.0 && negated > i64::MIN as f64 && negated < i64::MAX as f64 => Some(CellValue::Int(negated as i64)),
+        _ => finite(CellValue::Real(negated)),
     }
 }
 
@@ -1860,8 +1876,8 @@ fn hex_integer(token: &str) -> Option<i64> {
     if negative { n.checked_neg() } else { Some(n) }
 }
 
-/// A single literal wrapped in one or more pairs of parentheses, such as `(5)`, `('text')` or
-/// `((5))`. A parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown.
+/// A single literal wrapped in one or more pairs of parentheses, such as `(5)`, `('text')`,
+/// `(+X'41')` or `((5))`. A parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown.
 fn parenthesized_literal(tokens: &[&str], affinity: Affinity) -> Option<CellValue> {
     let mut start = 1;
     let mut end = matching_parenthesis(tokens)?;
@@ -1877,6 +1893,8 @@ fn parenthesized_literal(tokens: &[&str], affinity: Affinity) -> Option<CellValu
     match inside {
         [one] => literal_value(&[*one], affinity, false),
         [sign, _] if matches!(*sign, "+" | "-") || (*sign).eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
+        // A signed blob keeps its quoted hex beside the `X`, so it takes two tokens after the sign.
+        [sign, hex, _] if matches!(*sign, "+" | "-") && hex.eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
         _ => None,
     }
 }
