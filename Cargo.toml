@@ -112,8 +112,15 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Keep JS parser crate at opt-level = 1 to preserve its bounded PARSE_STACK thread budget.
+[profile.dev.package.craft-anything-js]
+opt-level = 1
+
+[profile.dev.package.craft-anything-evidence]
+opt-level = 1
 
 [profile.release]
 lto = "thin"
