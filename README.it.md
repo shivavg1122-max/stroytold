@@ -292,11 +292,25 @@ Gli installer e gli eseguibili sono code-signed. Lo zip portable conserva le imp
 | Build | File | Note |
 |---|---|---|
 | App universal (Apple Silicon + Intel) | `craft-anything-<ver>-macos-universal.dmg` | Signed e notarized |
-| CLI tool universal | `craft-anything-cli-<ver>-macos-universal.zip` | Signed e notarized; vedi sotto se macOS lo blocca |
+| CLI tool universal | `craft-anything-cli-<ver>-macos-universal.zip` | Signed e notarized; richiede una verifica online, quindi preferisci la copia nell'app (vedi sotto) |
 
 Le versioni successive alla 0.2.0 includono il tool da riga di comando nell'app, quindi per creare progetti
-non serve lo zip separato. È necessario solo per usare la riga di comando senza l'app.
+non serve lo zip separato. Per usarlo dal terminale, crea un link alla copia inclusa nell'app.
+È coperta dalla notarization dell'app, quindi macOS la apre senza una verifica online:
 
+```sh
+mkdir -p ~/.local/bin
+ln -sf "/Applications/Craft Anything.app/Contents/MacOS/craft-anything-cli" ~/.local/bin/craft-anything-cli
+~/.local/bin/craft-anything-cli --version
+```
+
+Il comando presuppone che l'app sia in `/Applications`; se è altrove, usa il suo percorso
+(scrivi la cartella home come `$HOME`, per esempio `"$HOME/Applications/Craft Anything.app/…"`:
+`~` non viene espanso tra virgolette). `ln -sf` sostituisce un eventuale `craft-anything-cli`
+già presente in `~/.local/bin`, per esempio quello dello zip. Il link smette di funzionare
+se sposti o rinomini l'app; in quel caso esegui di nuovo il comando con il nuovo percorso.
+
+Lo zip separato serve solo per usare la riga di comando senza l'app.
 Lo zip scaricato dal browser può essere bloccato con il messaggio "Apple could not verify craft-anything-cli"
 (un programma singolo non può portare con sé il ticket di notarization, quindi macOS deve verificarlo online).
 Un download dal terminale non viene controllato in questo modo; puoi procedere così:
@@ -413,6 +427,12 @@ L'AppImage contiene anche la CLI: esegui `<AppImage> --cli <command>` (per esemp
 | <img src="https://raw.githubusercontent.com/storytold/materialcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.materialcraft.png" alt="" width="32" height="32"> | **MaterialCraft** | Node-based procedural materials | [GitHub](https://github.com/storytold/materialcraft) | [Sito web](https://getartcraft.com/apps/materialcraft) |
 | <img src="https://raw.githubusercontent.com/storytold/craft-anything/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.craft-anything.png" alt="" width="32" height="32"> | **Craft Anything** | Scopri come funziona qualsiasi software, poi crea la tua versione | [GitHub](https://github.com/storytold/craft-anything) | [Sito web](https://getartcraft.com/apps/craft-anything) |
 | <img src="https://raw.githubusercontent.com/tangency-labs/solidcraft/main/assets/icons/app/linux/exports/hicolor/64x64/apps/io.tangencylabs.solidcraft.png" alt="" width="32" height="32"> | **SolidCraft** | CAD 3D parametrico di Tangency Labs (app della community) | [GitHub](https://github.com/tangency-labs/solidcraft) | |
+
+### Guide italiane della community
+
+Le [guide italiane curate da @arloo](https://github.com/arloo/craft-anything-it) sono mantenute
+in un repository indipendente. Ogni guida indica la revisione della fonte; per le modifiche successive,
+fai riferimento alla documentazione inglese di questo progetto.
 
 ## Licenza e crediti
 
