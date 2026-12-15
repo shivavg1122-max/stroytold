@@ -64,6 +64,29 @@ fn commands_and_exit_codes() {
     assert_eq!(e["error"]["code"], "bad_input");
 }
 
+/// The tool ids docs/tool-ids.md gives as examples, and its CLI spelling example, are commands a
+/// reader can run.
+#[test]
+fn the_tool_id_examples_in_the_docs_are_real_commands() {
+    let cfg = tempfile::tempdir().unwrap();
+    let out = cli(&["commands", "--format", "json"], cfg.path());
+    assert!(out.success);
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let has = |field: &str, name: &str| listed.as_array().unwrap().iter().any(|c| c[field] == name);
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/tool-ids.md")).unwrap().replace("\r\n", "\n");
+    let examples: String = doc.split("Examples:").nth(1).unwrap().split("\n\n").next().unwrap().to_string();
+    let spelling: String = doc.split("The CLI spelling").nth(1).unwrap().split('(').nth(1).unwrap().split(')').next().unwrap().to_string();
+    let ids: Vec<&str> = examples.split('`').skip(1).step_by(2).collect();
+    let spellings: Vec<&str> = spelling.split('`').skip(1).step_by(2).collect();
+    assert!(!ids.is_empty() && !spellings.is_empty(), "no examples found in docs/tool-ids.md");
+    let missing: Vec<&str> = ids.into_iter().filter(|id| !has("tool", id)).collect();
+    assert!(missing.is_empty(), "docs/tool-ids.md gives ids that aren't tool ids: {missing:?}");
+    for s in spellings {
+        let command = s.strip_prefix("craft-anything-cli ").unwrap_or_else(|| panic!("`{s}` is not a craft-anything-cli command"));
+        assert!(has("command", command), "docs/tool-ids.md spells a command that doesn't exist: {s}");
+    }
+}
+
 #[test]
 fn ai_request_rate_reads_changes_and_clears_an_api_backends_limit() {
     let config = tempfile::tempdir().unwrap();
